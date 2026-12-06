@@ -1,0 +1,78 @@
+# 릴리스에 소스 zip을 첨부해서 Publish하면 -> GitHub이 Windows에서 EXE를 빌드해서 같은 릴리스에 붙임
+#   - 릴리스 태그 숫자(V1.9.8)와 소스 lite_core.py 의 APP_VERSION 이 같아야 함 (다르면 빌드 안 함)
+#   - EXE가 이미 붙어 있으면 아무것도 안 함
+#   - 다시 돌리기: Actions 탭 -> "Build EXE from release" -> [Run workflow] -> 태그 입력
+#   - 저장소가 Private이면: Settings -> Secrets and variables -> Actions -> UPDATE_TOKEN (라인 PC용 읽기 토큰)
+name: Build EXE from release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '릴리스 태그 (예: V1.9.8)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Get source zip from the release
+        id: src
+        shell: pwsh
+        run: |
+          $assets = @((gh release view $env:TAG --json assets | ConvertFrom-Json).assets.name)
+          if ($LASTEXITCODE -ne 0) { throw "릴리스 $env:TAG 를 찾지 못함" }
+          if ($assets -contains 'DSMC_PRODUCT_TOOL.exe') { Write-Host "EXE already attached - nothing to do"; "skip=1" >> $env:GITHUB_OUTPUT; exit 0 }
+          $zip = $assets | Where-Object { $_ -like '*.zip' } | Select-Object -First 1
+          if (-not $zip) { throw "릴리스 $env:TAG 에 소스 zip이 없음 -> zip 첨부 후 Actions에서 [Run workflow]" }
+          gh release download $env:TAG --pattern $zip --dir dl
+          if ($LASTEXITCODE -ne 0) { throw "zip 다운로드 실패" }
+          Expand-Archive (Join-Path dl $zip) -DestinationPath src -Force
+          $main = Get-ChildItem src -Recurse -Filter dsmc_lite.pyw | Select-Object -First 1
+          if (-not $main) { throw "zip 안에 dsmc_lite.pyw 가 없음" }
+          $dir = $main.DirectoryName
+          $ver = [regex]::Match((Get-Content (Join-Path $dir lite_core.py) -Raw -Encoding UTF8), "APP_VERSION = '([\d.]+)'").Groups[1].Value
+          $tagver = [regex]::Match($env:TAG, '\d+(\.\d+)+').Value
+          if ($ver -ne $tagver) { throw "버전 불일치: 소스 APP_VERSION=$ver / 릴리스 태그=$env:TAG -> 둘을 같게 맞추세요" }
+          Write-Host "building $ver from $zip"
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+          "skip=0" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-python@v5
+        if: steps.src.outputs.skip == '0'
+        with:
+          python-version: '3.12'
+
+      - name: Build EXE and attach it to the release
+        if: steps.src.outputs.skip == '0'
+        shell: pwsh
+        working-directory: ${{ steps.src.outputs.dir }}
+        env:
+          UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller>=6.9" PySide6-Essentials paramiko
+          if ($LASTEXITCODE -ne 0) { throw "pip install 실패" }
+          Remove-Item update.json -ErrorAction SilentlyContinue
+          if ($env:UPDATE_TOKEN) { @{ token = $env:UPDATE_TOKEN } | ConvertTo-Json | Set-Content -Encoding UTF8 update.json }
+          $a = @('--noconfirm', '--onefile', '--windowed', '--collect-all', 'paramiko', '--exclude-module', 'tkinter',
+                 '--name', 'DSMC_PRODUCT_TOOL', '--add-data', 'pi;pi')
+          if (Test-Path update.json) { $a += @('--add-data', 'update.json;.') }
+          python -m PyInstaller @a dsmc_lite.pyw
+          if (-not (Test-Path dist\DSMC_PRODUCT_TOOL.exe)) { throw "빌드 실패" }
+          Remove-Item update.json -ErrorAction SilentlyContinue
+          $exe = (Resolve-Path dist\DSMC_PRODUCT_TOOL.exe).Path
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  DSMC_PRODUCT_TOOL.exe" | Set-Content -Encoding Ascii "$exe.sha256"
+          gh release upload $env:TAG $exe "$exe.sha256" --clobber
+          if ($LASTEXITCODE -ne 0) { throw "릴리스에 EXE 올리기 실패" }
+          Write-Host "done: DSMC_PRODUCT_TOOL.exe attached to $env:TAG"
