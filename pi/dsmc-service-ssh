@@ -1,0 +1,5 @@
+#!/bin/sh
+case "$SSH_ORIGINAL_COMMAND" in
+ status|enter|enter-1.3|enter-1.8|restore|clone-scan|clone-status|clone-cancel|clone-start-sda|clone-start-sdb|clone-start-sdc|clone-start-sdd) exec sudo -n /usr/local/sbin/dsmc-service-control "$SSH_ORIGINAL_COMMAND" ;;
+ *) echo 'Only status, enter, enter-1.3, enter-1.8, restore, clone-* are permitted' >&2; exit 2 ;;
+esac

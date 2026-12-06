@@ -1,0 +1,310 @@
+"""Easy inspection mode logic (easy_flow.py) with a simulated board: every step, PASS and FAIL paths, CSV."""
+import pathlib, sys, tempfile
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import lite_core as core
+import easy_flow as ef
+
+ok = 0
+
+
+def check(name, cond):
+    global ok
+    assert cond, name
+    ok += 1
+    print('PASS', name)
+
+
+class Board:
+    def __init__(self):
+        self.coils = 1 | 0b1110 | 1 << 12        # READY, sensors idle (active low = 1), PWR DET
+        self.regs = [0x4C52, 0x4001] + [0] * 30
+        self.regs[18] = 3200                      # 8.07 V
+        self.regs[19] = 5
+        self.regs[20] = 0
+        self.env = dict(ok=True, temp=24.3, humi=55.1)
+        self.busy = False
+        self.can = dict(running=False, rows=[])
+        self.t = 0.0
+
+    def state(self):
+        return dict(ok=True, board='1.8', coils=self.coils, regs=list(self.regs), env=self.env, age=0.12,
+                    motor=dict(busy=self.busy, fault=False, message=''))
+
+
+B = Board()
+R = ef.Runner()
+CTX = dict(connected=False, rev_ok=True, session=False, live=False, ip='192.168.0.82', registered=[41, 42], hostname='dsmc-v18-01', autosave=False)
+
+
+def tick(dt=0.2, **kw):
+    B.t += dt
+    st = B.state() if CTX.get('live') else None
+    ctx = dict(CTX, now=B.t, state=st, dec=core.decode_state(st) if st else None, can=B.can, can_running=B.can['running'], **kw)
+    v = R.tick(ctx)
+    for a in v['actions']:
+        ACTIONS.append(a)
+        if a == 'can_loopback':
+            B.can = dict(running=False, rows=[['0 (0x000)', 'LOOPBACK PASS', '', '', '', '', '']])
+        if a in ('motor_cw', 'motor_ccw'):
+            B.busy = True; B.coils |= 1 << 7; B.coils = (B.coils | 1 << 6) if a == 'motor_cw' else (B.coils & ~(1 << 6)); B.regs[20] = 420
+            B.cnt = 0; B.dirn = 1 if a == 'motor_cw' else -1      # like goFW/goBW: TIM3->CNT = 0
+        if a == 'motor_stop':
+            B.busy = False; B.coils &= ~(1 << 7); B.regs[20] = 0
+        if a == 'feeder_scan':          # only 41 and 63 answer on the bus
+            B.can = dict(running=False, rows=[['41 (0x029)', 'APP PASS', '0x029', '', 1, '', '2.1.0.2'], ['63 (0x03F)', 'APP PASS', '0x03F', '', 1, '', '2.1.0.2']]
+                         + [[f'{i} (0x{i:03X})', 'NO RESPONSE', '', '', '', '', '—'] for i in range(1, 256) if i not in (41, 63)]
+                         + [['291 (0x123)', 'APP PASS', '0x123', '', 1, '', '—']])      # noise frame from a bad cable
+        if a == 'feeder_read':          # FAIL_LEFT[id] = how many more reads that feeder misses
+            READ_IDS.append(R.feeder_target[:])
+            rows = []
+            for i in R.feeder_target:
+                miss = FAIL_LEFT.get(i, 0) > 0
+                FAIL_LEFT[i] = FAIL_LEFT.get(i, 0) - 1
+                rows.append([f'{i} (0x{i:03X})', 'F/W 버전', '', '', 0, '', '응답 없음' if miss else '2.1.0.2'])
+                if not miss:
+                    rows.append([f'{i} (0x{i:03X})', '절식 상태', '', '', 0, '', f'{FSTATE.get(i, 0)} (x)'])
+            B.can = dict(running=False, rows=rows)
+        if a == 'feeder_fasting':      # like the real feeder: toggles; NOACK feeders stay silent
+            FAST_IDS.append((R.local['fast_req'], R.feeder_target[:]))
+            rows = []
+            for i in R.feeder_target:
+                if i in NOACK:
+                    rows.append([f'{i} (0x{i:03X})', 'NO RESPONSE', '', '', '', '', '응답 없음'])
+                    continue
+                FSTATE[i] = FSTATE.get(i, 0) ^ 1
+                rows += [[f'{i} (0x{i:03X})', 'CMD ACK', '', '', 0, '', '절식 (토글) 응답 OK'], [f'{i} (0x{i:03X})', '절식 상태', '', '', 0, '', f'{FSTATE[i]} ({"절식 중" if FSTATE[i] else "급이 (절식 아님)"})']]
+            B.can = dict(running=False, rows=rows)
+    if B.busy:                      # turning: encoder runs (signed count, high word in R8)
+        B.cnt = getattr(B, 'cnt', 0) + 30 * getattr(B, 'dirn', 1)
+        u = B.cnt & 0xFFFFFFFF; B.regs[7] = u & 0xFFFF; B.regs[8] = u >> 16
+    return v
+
+
+ACTIONS = []
+READ_IDS = []
+FAST_IDS = []
+FAIL_LEFT = {}
+NOACK = set()
+FSTATE = {}
+v = tick()
+check('1 connect: tells to plug in the new board + Pi, button [장비 찾기 · 연결]', v['title'] == 'Pi 연결' and v['action'] == '장비 찾기 · 연결' and v['action_on'] and '새 보드' in v['say'])
+R.press(); v = tick()
+check('[장비 찾기 · 연결] -> find action (IP auto search)', 'find' in ACTIONS)
+v = tick(searching=True)
+check('while searching: says so, no button', '찾는 중' in v['say'] and not v['action'])
+CTX.update(connected=True, rev_ok=False); v = tick()
+check('new / old Pi server -> [설치 / 업데이트] button in the step', '설치 / 업데이트' in v['say'] and v['action'] == '설치 / 업데이트')
+CTX.update(session=True); v = tick()
+check('old Pi + leftover session -> [운영 복구] first (install is blocked)', '운영 복구' in v['say'] and v['action'] == '운영 복구' and v['action_on'])
+R.press(); tick()
+check('button sends restore', 'restore' in ACTIONS)
+CTX.update(session=False); v = tick()
+check('after restore -> [설치 / 업데이트] button', v['action'] == '설치 / 업데이트' and v['action_on'])
+R.press(); tick()
+check('button sends install', 'install' in ACTIONS)
+CTX.update(rev_ok=True); v = tick()
+check('connected -> step 2 검사 시작 automatically', v['title'] == '검사 시작' and v['steps'][0][1] == 'pass')
+R.press(); tick()
+check('[검사 시작] -> enter action', 'enter' in ACTIONS)
+CTX.update(session=True, live=True); v = tick(); v = tick()
+check('session + STM32 live -> step 3 자동 점검 started, loopback requested', v['title'] == '기본 자동 점검' and 'can_loopback' in ACTIONS)
+for _ in range(3):
+    v = tick()
+items = {a: (b, c) for a, b, c in v['items']}
+check('auto checks all PASS: ' + str({k: s for k, (x, s) in items.items()}), all(items[k][1] == 'PASS' for k in ('STM32 응답', 'FW 버전', '모터 전원 감지', '보호 플래그', 'CAN 칩 (루프백)', '온습도 센서')) and items['CAN ID (DIP)'] == ('5', 'INFO'))
+check('battery not checked any more, env shown', not any('배터리' in k for k in items) and items['온습도 센서'][0] == '24.3 °C · 55.1 %')
+check('[다음] enabled after auto check', v['next_on'])
+R.next(); v = tick()
+check('4 sensors: asks ZP first', v['title'] == '위치 센서' and 'ZP(원점) 센서에 자석을 대세요' == v['say'] and [t[3] for t in v['tiles']] == ['now', 'todo', 'todo'])
+B.coils &= ~(1 << 1); v = tick()          # magnet on ZP (active low)
+check('ZP detected -> PASS, now SP', v['tiles'][0][3] == 'pass' and 'SP(시작 위치)' in v['say'])
+B.coils |= 1 << 1
+B.coils &= ~(1 << 2); v = tick(); B.coils |= 1 << 2
+B.coils &= ~(1 << 3); v = tick(); B.coils |= 1 << 3; v = tick()
+check('SP, EP detected -> sensors PASS', v['steps'][3][1] == 'pass' and all(t[3] == 'pass' for t in v['tiles']))
+# stuck sensor on retry: already detected at start must not pass
+R.retry(); B.coils &= ~(1 << 1); v = tick(); v = tick()
+check('sensor stuck "detected" at start -> not PASS, asks to remove magnet', '이미 감지 중' in v['say'] and v['tiles'][0][3] == 'now')
+B.coils |= 1 << 1; tick(); B.coils &= ~(1 << 1); tick(); B.coils |= 1 << 1
+for n in (2, 3):
+    B.coils &= ~(1 << n); tick(); B.coils |= 1 << n
+v = tick()
+R.next(); v = tick()
+check('5 motor: needs a press, shows plan', v['title'] == '모터 CW · CCW' and v['action'] == '모터 시험 시작' and v['action_on'])
+R.press()
+for _ in range(120):
+    v = tick()
+    if R.status['motor'] in ('pass', 'fail'):
+        break
+items = {a: (b, c) for a, b, c in v['items']}
+check('CW then CCW ran and stopped, both counted from 0 (CCW counts down): ' + items['모터 CW'][0] + ' / ' + items['모터 CCW'][0], items['모터 CCW'][0].startswith('펄스 ') and int(items['모터 CCW'][0].split()[1]) > 100 and ACTIONS.count('motor_cw') == 1 and ACTIONS.count('motor_ccw') == 1 and ACTIONS.count('motor_stop') >= 2 and items['모터 CW'][1] == 'PASS' and items['모터 CCW'][1] == 'PASS')
+check('CCW starts only after CW stopped (pause between)', ACTIONS.index('motor_ccw') > ACTIONS.index('motor_stop'))
+R.next()
+for _ in range(10): v = tick(dt=1.0)
+items = {a: (b, c) for a, b, c in v['items']}
+check('6 feeder: scan 1~255 first, then talk only to the found 41,63: ' + items['급이기 통신'][0], ACTIONS.index('feeder_scan') < ACTIONS.index('feeder_read') and READ_IDS[-1] == [41, 63])
+check('feeder table: only 41,63 (291 from a bad cable ignored), with ID, FW and result', [ (f['id'], f['fw'], f['st']) for f in v['feeders']] == [(41, '2.1.0.2', 'ok'), (63, '2.1.0.2', 'ok')] and 'FW 2.1.0.2 × 2' in core.feeder_cards_html(v['feeders']))
+check('registered list ignored: 41,63 both talk -> 통신 PASS, IDs + FW shown: ' + items['급이기 통신'][0], items['급이기 통신'][1] == 'PASS' and items['급이기 통신'][0] == '통신 성공' and R.info['feeders'] == '2대 찾음 — 41,63 (FW 2.1.0.2)')
+check('fasting is NOT sent by itself: ON/OFF buttons wait', v['fasting'] is True and not FAST_IDS and items['급이기 절식'][1] == 'WAIT' and not v['next_on'])
+NOACK = {63}
+R.fasting(True)
+for _ in range(5): v = tick(dt=1.0)
+items = {a: (b, c) for a, b, c in v['items']}
+check('[절식 ON] -> toggle to 41,63 (both 해제); 63 no ACK -> FAIL naming it: ' + items['급이기 절식'][0], FAST_IDS[-1] == ('on', [41, 63]) and items['급이기 절식'][1] == 'FAIL' and 'ACK 없음 63' in items['급이기 절식'][0])
+NOACK = set()
+R.fasting(False)
+for _ in range(5): v = tick(dt=1.0)
+items = {a: (b, c) for a, b, c in v['items']}
+check('[절식 OFF] -> only 41 is 절식 now, so only 41 toggled; 63 already 해제: ' + items['급이기 절식'][0], FAST_IDS[-1] == ('off', [41]) and items['급이기 절식'] == ('절식 OFF ACK 1/1대 · 이미 해제 1대', 'PASS') and v['steps'][5][1] == 'pass' and FSTATE == {41: 0})
+R.fasting(False)
+for _ in range(5): v = tick(dt=1.0)
+check('[절식 OFF] again: all already 해제 -> nothing sent, PASS', len(FAST_IDS) == 2 and {a: (b, c) for a, b, c in v['items']}['급이기 절식'] == ('이미 모두 해제 — 안 보냄', 'PASS'))
+NOACK = {63}; R.fasting(True)
+for _ in range(5): v = tick(dt=1.0)
+NOACK = set()
+R.next(); v = tick()
+check('7 result: overall FAIL (feeder), one big [다음 장비 검사 ▶]', v['overall'] == 'FAIL' and v['action'] == '다음 장비 검사 ▶' and v['action_on'] and '불합격' in v['say'])
+check('result names the failed items: ' + v['hint'].splitlines()[0], v['hint'].startswith('불합격 항목: ') and '급이기 절식' in v['hint'].splitlines()[0])
+tmp = tempfile.mkdtemp()
+path = ef.save_csv(R.record(dict(ip='192.168.0.82')), tmp)
+path = ef.save_csv(R.record(dict(ip='192.168.0.82')), tmp)
+text = pathlib.Path(path).read_text(encoding='utf-8-sig')
+check('CSV: one header + one row per save, hostname/CAN ID/FW in it', text.count('시각') == 1 and text.count('dsmc-v18-01') == 2 and ',5,' in text and '4.0.0.1' in text and 'FAIL' in text)
+R.press(); v = tick()
+check('[다음 장비 검사 ▶] -> next_unit action (restore + save + disconnect in the UI)', 'next_unit' in ACTIONS)
+
+# second run: things fail
+B2 = Board(); B.__dict__.update(B2.__dict__); B.regs[18] = 0; B.env = dict(ok=False, error='온습도 센서(0x44) 응답 없음'); B.coils &= ~(1 << 12)
+R.reset(); ACTIONS.clear(); CTX.update(session=True, live=True)
+B.can = dict(running=False, rows=[])
+for _ in range(60):
+    v = tick()
+items = {a: (b, c) for a, b, c in v['items']}
+check('auto: no sensor, PWR OFF, no loopback answer -> those FAIL', items['온습도 센서'][1] == 'FAIL' and items['모터 전원 감지'] == ('OFF', 'FAIL') and v['steps'][2][1] == 'fail')
+check('finished step (auto, failed) shows ONE big centre [다음 단계 ▶]', v['action'] == '다음 단계 ▶' and v['action_on'] and '다음 단계' in v['say'])
+R.press(); v = tick(); t0 = B.t
+check('centre [다음 단계 ▶] moves on to the sensor step', v['title'] == '위치 센서' and v['action'] != '다음 단계 ▶')
+for _ in range(170):
+    v = tick()
+check('sensor never seen for 30 s -> FAIL and moves on', {a: c for a, b, c in v['items']}['ZP 센서'] == 'FAIL')
+R.fail_and_next(); v = tick()
+check('[FAIL 처리하고 다음] -> remaining sensors FAIL, now motor step', v['title'] == '모터 CW · CCW' and {a: c for a, b, c in v['items']}['EP 센서'] == 'FAIL')
+check('motor refuses to start with PWR OFF', not v['action_on'] and '모터 전원 OFF' in v['say'])
+CTX['registered'] = []
+R.fail_and_next()
+for _ in range(10): v = tick(dt=1.0)
+R.fasting(True)
+for _ in range(5): v = tick(dt=1.0)
+check('second run: scan finds 41,63, both answer, fasting ON ACK -> PASS', v['steps'][5][1] == 'pass' and {a: c for a, b, c in v['items']}['급이기 통신'] == 'PASS')
+# ---- feeder retries: 63 misses 2 reads -> auto retry gets it
+def feeder_step_again(n=40):
+    R.goto(5); READ_IDS.clear(); FAST_IDS.clear(); FSTATE.clear()
+    for _ in range(n):
+        v = tick(dt=1.0)
+        if R.local.get('phase') in ('done', 'wait_retry', 'fasting'):
+            break
+    return v
+FAIL_LEFT.clear(); FAIL_LEFT[63] = 2
+v = feeder_step_again()
+it = {a: (b, c) for a, b, c in v['items']}
+check('63 misses twice -> retried only 63 automatically, then PASS: ' + str(READ_IDS), READ_IDS == [[41, 63], [63], [63]] and it['급이기 통신'][1] == 'PASS')
+FAIL_LEFT.clear(); FAIL_LEFT[63] = 99
+v = feeder_step_again()
+check('after 3 automatic retries it stops and asks for [재시도]: ' + v['say'], len(READ_IDS) == 4 and v['action'] == '재시도' and v['action_on'] and R.local['phase'] == 'wait_retry' and v['fasting'] is None)
+R.press()
+for _ in range(10):
+    v = tick(dt=1.0)
+    if R.local.get('phase') in ('done', 'fasting'): break
+it = {a: (b, c) for a, b, c in v['items']}
+check('[재시도] fails again -> FAIL, says feeder or DSMC may be bad: ' + it['급이기 통신'][0], READ_IDS[-1] == [63] and len(READ_IDS) == 5 and it['급이기 통신'][1] == 'FAIL' and it['급이기 통신'][0] == '통신 실패' and '급이기 불량 또는 DSMC 불량' in R.info['feeders'])
+R.fasting(True)
+for _ in range(5): v = tick(dt=1.0)
+check('fasting goes only to the one that communicated (41); step stays FAIL', FAST_IDS[-1] == ('on', [41]) and v['steps'][5][1] == 'fail')
+FAIL_LEFT.clear(); FAIL_LEFT[63] = 4
+v = feeder_step_again(); R.press()
+for _ in range(10):
+    v = tick(dt=1.0)
+    if R.local.get('phase') in ('done', 'fasting'): break
+it = {a: (b, c) for a, b, c in v['items']}
+check('[재시도] works -> 통신 PASS', it['급이기 통신'][1] == 'PASS' and R.local['ok_ids'] == {41, 63})
+FAIL_LEFT.clear()
+
+# ---- motor safety
+def motor_run_until(cond, n=80):
+    for _ in range(n):
+        v = tick()
+        if cond(): return v
+    return v
+
+def fresh_motor_step():
+    B.__dict__.update(Board().__dict__); CTX.update(session=True, live=True, registered=[41])
+    R.reset(); R.goto(4); R.status.update(connect='pass', enter='pass', auto='pass', sensors='pass'); ACTIONS.clear()
+    v = tick(); R.press(); return v
+
+fresh_motor_step()
+motor_run_until(lambda: B.busy)
+R.abort('중단됨 (Esc)'); tick(); ACTIONS_after = list(ACTIONS)
+for _ in range(30): tick()
+check('Esc during CW: motor stopped, CCW never started, both FAIL "중단됨"', 'motor_stop' in ACTIONS and 'motor_ccw' not in ACTIONS and R.items['cw'][1] == 'FAIL' and '중단' in R.items['ccw'][0] and R.status['motor'] == 'fail')
+
+fresh_motor_step()
+motor_run_until(lambda: B.busy)
+CTX['live'] = False
+for _ in range(5): tick()
+CTX['live'] = True
+for _ in range(20): tick()
+check('STM32 drops out mid-run: stop sent, FAIL "응답 끊김", no CCW', 'motor_stop' in ACTIONS and 'motor_ccw' not in ACTIONS and '끊김' in R.items['cw'][0])
+
+class Stuck(Board):
+    pass
+fresh_motor_step()
+_stop = ACTIONS.count('motor_stop')
+motor_run_until(lambda: B.busy)
+# motor ignores STOP: keep it running
+orig_tick = tick
+def stuck_tick(dt=0.2, **kw):
+    v = orig_tick(dt, **kw); B.busy = True; B.coils |= 1 << 7; return v
+for _ in range(60): stuck_tick()
+check('motor does not stop: STOP re-sent, test ends, CCW never started', ACTIONS.count('motor_stop') >= 2 and 'motor_ccw' not in ACTIONS and R.status['motor'] == 'fail' and '멈추지 않아' in R.items['ccw'][0])
+B.busy = False; B.coils &= ~(1 << 7)
+
+fresh_motor_step()
+motor_run_until(lambda: B.busy)
+R.retry(); tick()
+check('[다시] during the run sends STOP first', 'motor_stop' in ACTIONS)
+
+# ---- inspection settings
+cfg = ef.make_cfg({'items': {'env': False, 'zp': False, 'sp': False, 'ep': False, 'ccw': False, 'stm': False, 'bogus': True},
+                   'temp_min': 'x', 'temp_max': 999, 'sensor_timeout': 1, 'cur_min': 2000})
+check('settings sanitised: STM32 forced on, bad numbers -> default/clamped', cfg['items']['stm'] and 'bogus' not in cfg['items'] and cfg['temp_min'] == -10.0 and cfg['temp_max'] == 125 and cfg['sensor_timeout'] == 5 and cfg['cur_min'] < cfg['cur_max'])
+B.__dict__.update(Board().__dict__); B.env = dict(ok=False, error='없음'); CTX.update(session=True, live=True, registered=[41])
+cfg = ef.make_cfg({'items': {'env': False, 'zp': False, 'sp': False, 'ep': False, 'ccw': False}})
+R = ef.Runner(cfg); ACTIONS.clear()
+for _ in range(20):
+    v = tick()
+items = {a: c for a, b, c in v['items']}
+check('temp/humidity check off -> not checked at all (no FAIL without sensor)', '온습도 센서' not in items and v['steps'][2][1] == 'pass')
+R.next(); v = tick()
+check('all three sensors off -> step skipped', v['steps'][3][1] == 'skip' and '꺼진 단계' in v['say'])
+R.next(); v = tick(); R.press()
+for _ in range(60):
+    v = tick()
+    if R.status['motor'] in ('pass', 'fail'): break
+check('CCW off -> only CW runs, motor PASS', ACTIONS.count('motor_cw') == 1 and 'motor_ccw' not in ACTIONS and R.status['motor'] == 'pass' and '모터 CCW' not in {a for a, b, c in v['items']})
+c2 = ef.make_cfg({'temp_min': 25.0, 'temp_max': 60.0})
+R2 = ef.Runner(c2); B.env = dict(ok=True, temp=24.3, humi=55.1); R = R2; ACTIONS.clear()
+for _ in range(15):
+    v = tick()
+check('temperature limit 25~60 °C: 24.3 °C FAIL', {a: c for a, b, c in v['items']}['온습도 센서'] == 'FAIL')
+check('settings change mid-inspection waits for [처음부터]', R2.set_cfg(cfg) is False and R2.cfg['temp_min'] == 25.0 and (R2.reset() or R2.cfg['items']['env'] is False))
+fp = pathlib.Path(tempfile.mkdtemp()) / 'dsmc_inspect.json'
+ef.save_cfg_file(cfg, fp)
+check('settings file save -> load gives the same settings', ef.load_cfg_file(fp) == cfg)
+bad = fp.with_name('other.json'); bad.write_text('{"a": 1}', encoding='utf-8')
+try:
+    ef.load_cfg_file(bad); refused = False
+except ValueError:
+    refused = True
+check('a random JSON file is refused', refused)
+print(f'\nALL {ok} PASS')

@@ -1,0 +1,91 @@
+"""IP search helpers: Windows command output parsing (Korean / English), candidate ranking, bench host choice, ID lists."""
+import pathlib, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import lite_core as core
+
+ok = 0
+def rejected_ids(x):
+    try:
+        core.parse_id_list(x)
+        return False
+    except ValueError:
+        return True
+def check(name, cond):
+    global ok
+    assert cond, name
+    ok += 1
+    print('PASS', name)
+
+ARP_KO = """
+인터페이스: 192.168.0.15 --- 0x7
+  인터넷 주소           물리적 주소           유형
+  192.168.0.1           88-36-6c-11-22-33     동적
+  192.168.0.82          dc-a6-32-ab-cd-ef     동적
+  192.168.0.255         ff-ff-ff-ff-ff-ff     정적
+  224.0.0.22            01-00-5e-00-00-16     정적
+
+인터페이스: 169.254.10.2 --- 0x12
+  인터넷 주소           물리적 주소           유형
+  169.254.33.7          e4-5f-01-00-11-22     동적
+"""
+arp = core.parse_arp(ARP_KO)
+check('ARP (Korean) parsed, broadcast/multicast dropped', ('192.168.0.82', 'dc:a6:32:ab:cd:ef') in arp and ('169.254.33.7', 'e4:5f:01:00:11:22') in arp and not any(ip.endswith('.255') or ip.startswith('224.') for ip, _ in arp))
+check('Raspberry Pi MAC recognised', core.is_pi_mac('dc-a6-32-ab-cd-ef') and core.is_pi_mac('E4:5F:01:00:11:22') and not core.is_pi_mac('88-36-6c-11-22-33'))
+
+IF_EN = """
+Idx     Met         MTU          State                Name
+---  ----------  ----------  ------------  ---------------------------
+  1          75  4294967295  connected     Loopback Pseudo-Interface 1
+ 12          25        1500  connected     Ethernet
+ 18          35        1500  disconnected  Wi-Fi
+"""
+IF_KO = """
+Idx     Met         MTU          상태                이름
+---  ----------  ----------  ------------  ---------------------------
+  1          75  4294967295  연결됨           Loopback Pseudo-Interface 1
+ 12          25        1500  연결됨           이더넷
+"""
+check('IPv6 interfaces (EN/KO): connected, no loopback', core.parse_ipv6_interfaces(IF_EN) == [12] and core.parse_ipv6_interfaces(IF_KO) == [12])
+
+NB_KO = """
+인터페이스 12: 이더넷
+
+인터넷 주소                              물리적 주소       유형
+--------------------------------------------  -----------------  -----------
+fe80::1a2b:3c4d:5e6f:7788                     dc-a6-32-ab-cd-ef  Reachable
+ff02::1                                       33-33-00-00-00-01  Permanent
+fe80::9999                                    33-33-00-00-00-02  Permanent
+"""
+nb = core.parse_ipv6_neighbors(NB_KO)
+check('IPv6 neighbours with %scope, multicast dropped', nb == [('fe80::1a2b:3c4d:5e6f:7788%12', 'dc:a6:32:ab:cd:ef')])
+
+# discover() with injected commands (no network): ARP Pi on link-local, no subnet scan
+core.resolve_names = lambda names, timeout=3.0: {}
+core.ssh_banner = lambda host, timeout=.6: 'SSH-2.0-OpenSSH_8.4p1 Raspbian-5+deb11u3' if host.startswith(('169.254.33.7', '192.168.0.82')) else None
+fake = lambda args, timeout=6: ARP_KO if args[0] == 'arp' else ''
+res = core.discover(cmd=fake, local=['169.254.10.2'], deep=False)
+check('discover: Pi candidates from ARP, best first: ' + ', '.join(d['host'] for d in res), [d['host'] for d in res] == ['169.254.33.7', '192.168.0.82'] and all(d['pi'] for d in res))
+core.ssh_banner = lambda host, timeout=.6: 'SSH-2.0-OpenSSH_8.4p1 Raspbian'
+fake2 = lambda args, timeout=6: ARP_KO if args[0] == 'arp' else (NB_KO if 'neighbors' in args else (IF_KO if 'interfaces' in args else ''))
+core.os.name, saved = 'nt', core.os.name
+try:
+    res2 = core.discover(cmd=fake2, local=['192.168.0.15'], deep=False)
+finally:
+    core.os.name = saved
+check('same Pi over IPv4 and IPv6 shown once: ' + ', '.join(d['host'] for d in res2), [d['host'] for d in res2].count('192.168.0.82') == 1 and not any(':' in d['host'] for d in res2) and 'IPv6도 가능' in core.describe_candidate([d for d in res2 if d['host'] == '192.168.0.82'][0]))
+check('candidate description readable', 'Raspberry Pi' in core.describe_candidate(res[0]) and 'ARP' in core.describe_candidate(res[0]))
+
+check('bench host: IPv4 SSH host used as is', core.pick_bench_host('192.168.0.82', [], local=[]) == '192.168.0.82')
+check('bench host: IPv6 / name SSH -> Pi IPv4 on a PC subnet', core.pick_bench_host('dsmcMP2.local', [{'ip': '10.0.0.5'}, {'ip': '169.254.33.7'}], local=['169.254.10.2']) == '169.254.33.7')
+check('bench host: none when Pi has no IPv4', core.pick_bench_host('fe80::1%12', [], local=['169.254.10.2']) is None)
+def rejected(x):
+    try:
+        core.check_ip(x)
+        return False
+    except ValueError:
+        return True
+check('host input accepts IPv4 / IPv6 link-local / name, rejects junk',
+      core.check_ip(' 192.168.0.82 ') == '192.168.0.82' and core.check_ip('[fe80::1%12]') == 'fe80::1%12'
+      and core.check_ip('dsmcMP2.local') == 'dsmcMP2.local' and all(rejected(x) for x in ('192.168.0.300', 'a b', '-x', '1.2.3', 'fe80::1%a b', 'fe80::1%')))
+check('feeder ID list: "1-3, 7;9" -> canonical "1-3,7,9"', core.ids_text(core.parse_id_list('1 - 3, 07;9')) == '1-3,7,9' and rejected_ids('0-3') and rejected_ids('5-1'))
+print(f'\nALL {ok} PASS')

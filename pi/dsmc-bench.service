@@ -1,0 +1,15 @@
+[Unit]
+Description=M3SEN DSMC bench diagnostic, PCB V1.3/V1.8 (manual maintenance only)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/dsmc-bench
+# Written by service_control enter: DSMC_BOARD=1.3|1.8, DSMC_PORT=/dev/ttyAMA1|/dev/serial0
+EnvironmentFile=/run/dsmc-bench.env
+ExecStart=/usr/bin/python3 /opt/dsmc-bench/dsmc_web.py --board ${DSMC_BOARD} --port ${DSMC_PORT} --enable-motor --enable-aux --log-dir /var/lib/dsmc-bench/logs
+Restart=no
+KillSignal=SIGTERM
+TimeoutStopSec=30
+UMask=0077
