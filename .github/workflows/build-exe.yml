@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '릴리스 태그 (예: V1.9.8)'
+        description: '릴리스 태그 (예: V1.9.8 — 1.9.8 만 써도 됨)'
         required: true
 
 permissions:
@@ -29,8 +29,16 @@ jobs:
         id: src
         shell: pwsh
         run: |
-          $assets = @((gh release view $env:TAG --json assets | ConvertFrom-Json).assets.name)
-          if ($LASTEXITCODE -ne 0) { throw "릴리스 $env:TAG 를 찾지 못함" }
+          $tag = $null
+          $want = $env:TAG.Trim()
+          foreach ($t in @($want, "V$want", "v$want", ($want -replace '^[vV]', ''))) {   # 1.9.8 / V1.9.8 / v1.9.8 모두 허용
+            gh release view $t --json tagName *> $null
+            if ($LASTEXITCODE -eq 0) { $tag = $t; break }
+          }
+          if (-not $tag) { throw "릴리스 '$want' 를 찾지 못함 -> Releases 에 있는 태그 이름 그대로 입력 (예: V1.9.8)" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          $env:TAG = $tag
+          $assets = @((gh release view $tag --json assets | ConvertFrom-Json).assets.name)
           if ($assets -contains 'DSMC_PRODUCT_TOOL.exe') { Write-Host "EXE already attached - nothing to do"; "skip=1" >> $env:GITHUB_OUTPUT; exit 0 }
           $zip = $assets | Where-Object { $_ -like '*.zip' } | Select-Object -First 1
           if (-not $zip) { throw "릴리스 $env:TAG 에 소스 zip이 없음 -> zip 첨부 후 Actions에서 [Run workflow]" }
@@ -58,13 +66,14 @@ jobs:
         working-directory: ${{ steps.src.outputs.dir }}
         env:
           UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
+          TAG: ${{ steps.src.outputs.tag }}
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "pyinstaller>=6.9" PySide6-Essentials paramiko
+          python -m pip install "pyinstaller>=6.9" PySide6-Essentials paramiko truststore certifi
           if ($LASTEXITCODE -ne 0) { throw "pip install 실패" }
           Remove-Item update.json -ErrorAction SilentlyContinue
           if ($env:UPDATE_TOKEN) { @{ token = $env:UPDATE_TOKEN } | ConvertTo-Json | Set-Content -Encoding UTF8 update.json }
-          $a = @('--noconfirm', '--onefile', '--windowed', '--collect-all', 'paramiko', '--exclude-module', 'tkinter',
+          $a = @('--noconfirm', '--onefile', '--windowed', '--collect-all', 'paramiko', '--hidden-import', 'truststore', '--collect-data', 'certifi', '--exclude-module', 'tkinter',
                  '--name', 'DSMC_PRODUCT_TOOL', '--add-data', 'pi;pi')
           if (Test-Path update.json) { $a += @('--add-data', 'update.json;.') }
           python -m PyInstaller @a dsmc_lite.pyw
