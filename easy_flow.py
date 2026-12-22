@@ -843,7 +843,7 @@ class Runner:
             view['say'] = f'복제 중… {c.get("pct") or 0:.0f}%'
             view['warn'] = '⚠ 끝날 때까지 새 카드와 전원을 빼지 마세요'
             view['detail'] = c.get('phase', '') + (f'   {gb(c.get("copied"))} / {gb(c.get("used"))} GB' if c.get('copied') else '')
-            view['hint'] = 'Pi와 통신이 안 됩니다. Pi 전원과 LAN 선을 확인하세요.' if ctx.get('clone_lost') else '끝나면 자동으로 다음 화면으로 넘어갑니다.'
+            view['hint'] = 'Pi와 통신이 안 됩니다. Pi 전원과 LAN 선을 확인하세요. 계속 안 되면 이 프로그램을 껐다 켜세요.' if ctx.get('clone_lost') else '끝나면 자동으로 다음 화면으로 넘어갑니다.'
             view['alt'] = '복제 중지'
         elif L['phase'] == 'scan':
             view['say'] = '새 카드를 확인하는 중…'

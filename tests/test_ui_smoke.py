@@ -473,6 +473,25 @@ try:
     check('done -> 완료 step, no popup: ' + app.e_say.text(), app.easy.key() == 'result' and app.e_action.text() == '다음 카드 복제 ▶' and len(asked) == n)
     app.e_action.clicked.fns[0](); pump(.5); app.e_action.clicked.fns[0](); pump(.7); app.e_alt.clicked.fns[0](); pump(.7)
     check('[복제 중지] -> stopped, reason shown: ' + app.e_hint.text(), 'clone-cancel' in FakeSsh.actions and '중지' in app.e_hint.text() and app.e_action.text() == '복제 시작')
+    _svc2 = FakeSsh.service; _lost = [2]
+    def _flaky(self, action):              # the Pi starts copying, but the start reply and the next status are lost
+        r = _svc2(self, action)
+        if action.startswith('clone-start') or (action == 'clone-status' and _lost[0] > 0 and FakeSsh.clone.get('running')):
+            _lost[0] -= 1
+            raise RuntimeError('timed out')
+        return r
+    FakeSsh.service = _flaky
+    app.e_action.clicked.fns[0]()
+    for _ in range(20):
+        pump(.25)
+        if app.e_alt.text() == '복제 중지': break
+    check('start reply lost but the Pi copies -> found again and followed: ' + app.e_say.text(), app.clone.get('running') and app.e_alt.text() == '복제 중지')
+    FakeSsh.service = _svc2; pump(5.5)
+    app.easy.reset(); pump(.5)
+    FakeSsh.service = lambda self, action: dict(ok=False, session=True, service_revision=core.REVISION, error='SD 복제 중') if action == 'restore' else _svc2(self, action)
+    app.e_alt.clicked.fns[0](); pump(1.0)
+    check('restore refused by the Pi -> not stuck, connection kept', app.next_flow is None and app.ssh is not None)
+    FakeSsh.service = _svc2; app.svc_q.put('status'); pump(.6)
     FakeSsh.service = _scan; app.ask = _ask; del app.ask
     app.e_tabs['dsmc'].clicked.fns[0](); app.toggle_mode(); pump(.3)
 

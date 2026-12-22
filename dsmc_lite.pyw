@@ -1144,6 +1144,7 @@ class App(QMainWindow):
             self.svc_error = ''
             self.install_err = ''
             self.clone = {}
+            self.clone_easy = self.clone_lost = False
             self.can = {}
             self.connecting = False
             self.conn_text.setText('새 장비 연결 대기')
@@ -1752,6 +1753,8 @@ class App(QMainWindow):
             if action != 'status' or self.svc.get('error') != self.last_err:
                 self.note(f'{action}: {self.svc.get("error")}')
             self.last_err = str(self.svc.get('error'))
+            if action == 'restore':
+                self.next_flow = None          # refused by the Pi: give the buttons back
             if action in ('enter', 'restore'):
                 QMessageBox.critical(self, core.APP_NAME, f'{names[action]} 실패\n\n{self.svc.get("error")}')
         else:
@@ -1950,6 +1953,7 @@ class App(QMainWindow):
                 self.clone_lost = True
             elif self.clone_easy and action != 'clone-cancel':
                 self.easy.clone_stopped(msg)
+                self.clone_lost = action.startswith('clone-start')     # the copy may have started anyway: _clone_tick asks until the Pi answers
             else:
                 QMessageBox.critical(self, core.APP_NAME, f'SD 복제\n\n{msg}')
             return
@@ -2073,7 +2077,7 @@ class App(QMainWindow):
             self.clone_checked = self.ssh
             self.svc_q.put('clone-status')
             self.clone_poll_t = now
-        elif self.clone.get('running') and now - self.clone_poll_t > 1.5:
+        elif (self.clone.get('running') or (self.clone_easy and self.clone_lost)) and now - self.clone_poll_t > 1.5:
             self.clone_poll_t = now
             self.svc_q.put('clone-status')
 
@@ -2308,6 +2312,8 @@ class App(QMainWindow):
             if self.live():
                 self._banner(f'● 검사 중 · {self.ssh.host} · 보드 {s.get("board")} · STM32 OK', 'ok',
                              '운영 프로그램 정지 상태. 끝나면 [운영 복구]')
+            elif self.stack.currentIndex() == 0 and self.easy.clone_only():
+                self._banner(f'● {self.ssh.host} · SD 복제 준비됨', 'ok', '운영 프로그램 정지 상태. 모두 끝나면 [끝내기 · 운영 복구]')
             elif self.stack.currentIndex() == 0 and self.easy.feed_only() and self.live(need_stm=False):
                 self._banner(f'● 검사 중 · {self.ssh.host} · {easy_flow.PRODUCTS[self.easy.product]["name"]} · CAN {self.easy.bus_text()}', 'ok',
                              '급이기 보드 검사: 보드(STM32) 응답은 필요 없음. 모두 끝나면 [검사 끝내기 · 운영 복구]')
