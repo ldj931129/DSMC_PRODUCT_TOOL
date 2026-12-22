@@ -11,16 +11,19 @@ import lite_core as core
 STEPS = [('connect', 'Pi 연결'), ('enter', '검사 시작'), ('auto', '기본 자동 점검'), ('sensors', '위치 센서'),
          ('motor', '모터 CW · CCW'), ('feeder', '급이기 통신'), ('result', '결과 확인')]
 FEED_STEPS = [('connect', 'Pi 연결'), ('enter', '검사 시작'), ('feeder', '급이기 통신'), ('result', '결과 확인')]
+CLONE_STEPS = [('connect', 'Pi 연결'), ('enter', '복제 준비'), ('clone', 'SD 복제'), ('result', '완료')]
 # What is inspected. DEEPFEED boards carry the same CAN IC on both farms; only the bus speed / sample point differ.
 #   dsmc   : DSMC board + Pi (its feeders = DEEPFEED 임신사, 500 kbps / 80 %)
 #   feed_g : DEEPFEED 임신사 board alone (DSMC bus, 500 kbps / 80 %)
 #   feed_f : DEEPFEED 분만사 board alone (GATEWAY bus, 250 kbps / 60 %)
+#   clone  : no inspection, only copies the Pi's SD card (preset unused)
 PRODUCTS = {
     'dsmc': dict(name='DSMC', tab='DSMC 보드', preset='DSMC · 임신사 500k / 80%', steps=STEPS, file='DSMC', unit='장비'),
     'feed_g': dict(name='DEEPFEED 임신사', tab='DEEPFEED 임신사', preset='DSMC · 임신사 500k / 80%', steps=FEED_STEPS,
                    file='DEEPFEED_임신사', unit='급이기'),
     'feed_f': dict(name='DEEPFEED 분만사', tab='DEEPFEED 분만사', preset='GATEWAY · 분만사 250k / 60%', steps=FEED_STEPS,
                    file='DEEPFEED_분만사', unit='급이기'),
+    'clone': dict(name='SD 복제', tab='SD 복제', preset='DSMC · 임신사 500k / 80%', steps=CLONE_STEPS, file='SD_복제', unit='카드'),
 }
 SENSORS = [(1, 'ZP', '원점'), (2, 'SP', '시작 위치'), (3, 'EP', '끝 위치')]
 ITEM_ORDER = [('stm', 'STM32 응답'), ('fw', 'FW 버전'), ('pwr', '모터 전원 감지'), ('prot', '보호 플래그'), ('loop', 'CAN 칩 (루프백)'),
@@ -87,7 +90,11 @@ class Runner:
 
     def feed_only(self):
         """DEEPFEED board inspection: Pi connection + CAN broadcast search only."""
-        return self.product != 'dsmc'
+        return self.product.startswith('feed_')
+
+    def clone_only(self):
+        """SD 복제 tab: no inspection items, no CSV."""
+        return self.product == 'clone'
 
     def bus(self):
         """(baud, sample %) this inspection always uses, whatever the developer-mode CAN fields say."""
@@ -208,6 +215,11 @@ class Runner:
         elif k == 'feeder' and self.local.get('phase') == 'wait_rescan':
             self.local.update(phase='scan', manual=True)
             self.local.pop('scan_t', None)
+        elif k == 'clone' and self.local.get('phase') == 'ready':
+            self.local.update(phase='scan', msg='')
+            self.pending_actions.append('clone_scan')
+        elif k == 'result' and self.clone_only():
+            self.reset()                                 # [다음 카드 복제 ▶] = same Pi, back to the copy step
         elif k == 'result' and self.feed_only():
             self.pending_actions.append('next_feeder')   # [다음 급이기 검사 ▶] = save, keep the Pi session, search again
         elif k == 'result':
@@ -215,8 +227,23 @@ class Runner:
 
     def press_alt(self):
         """The quiet second button under the big one (DEEPFEED result: finish = restore + save + disconnect)."""
-        if self.key() == 'result' and self.feed_only():
+        if self.key() == 'clone' and self.local.get('phase') == 'run':
+            self.pending_actions.append('clone_cancel')
+        elif self.key() == 'clone' or (self.key() == 'result' and (self.feed_only() or self.clone_only())):
             self.pending_actions.append('next_unit')
+
+    # SD 복제: the UI reports back what the Pi answered
+    def clone_waiting(self):
+        return self.key() == 'clone' and self.local.get('phase') == 'scan'
+
+    def clone_started(self):
+        if self.clone_waiting():
+            self.local['phase'] = 'run'
+
+    def clone_stopped(self, msg=''):
+        """No card / refused / answered [아니요]: back to the start button, with the reason."""
+        if self.clone_waiting():
+            self.local.update(phase='ready', msg=msg)
 
     def next_feeder(self):
         """DEEPFEED: same Pi, next board -> clear the results and go straight back to the broadcast search."""
@@ -335,7 +362,10 @@ class Runner:
             view['say'] = '장비를 찾는 중…'
             view['hint'] = '공유기 연결과 PC 직결을 모두 찾습니다. Pi가 1대면 바로 연결하고, 여러 대면 목록에서 지금 검사할 장비를 고르세요.'
             return
-        if self.feed_only():
+        if self.clone_only():
+            view['say'] = '복제할 SD카드가 든 Pi를 켜고 1분 뒤 [장비 찾기 · 연결]'
+            view['hint'] = 'Pi는 DSMC 보드에 연결된 상태여야 합니다. IP는 자동으로 찾습니다. 찾지 못하면 담당자를 부르세요.'
+        elif self.feed_only():
             view['say'] = '검사용 Pi(시험 지그)를 켜고 [장비 찾기 · 연결]'
             view['hint'] = (f'Pi의 CAN으로 급이기 보드를 검사합니다 ({PRODUCTS[self.product]["name"]} · {self.bus_text()}).\n'
                             'Pi는 한 번만 연결하면 됩니다. 급이기 보드만 바꿔 끼우며 검사합니다.')
@@ -350,16 +380,18 @@ class Runner:
         if not ctx.get('connected'):
             self.goto(0)
             return
-        if ctx.get('session') and (ctx.get('live') or self.feed_only()):
+        if ctx.get('session') and (ctx.get('live') or self.feed_only() or self.clone_only()):
             self.status['enter'] = 'pass'
             self.goto(self.idx + 1)
             return
         view['hint'] = ('Pi의 운영 프로그램을 잠시 멈추고 CAN 검사를 시작합니다. 검사를 모두 마치면 [검사 끝내기 · 운영 복구]가 되돌립니다.'
                         if self.feed_only() else
+                        'Pi의 운영 프로그램을 잠시 멈춥니다. 복제를 모두 마치면 [끝내기 · 운영 복구]가 되돌립니다.' if self.clone_only() else
                         'Pi의 운영 프로그램을 잠시 멈추고 검사를 시작합니다. 검사가 끝나면 마지막 [다음 장비 검사 ▶]가 자동으로 되돌립니다.')
         if not ctx.get('session'):
-            view['say'] = '[검사 시작]을 누르세요'
-            view.update(action='검사 시작', action_on=not ctx.get('busy'))
+            word = '복제 준비' if self.clone_only() else '검사 시작'
+            view['say'] = f'[{word}]{"를" if self.clone_only() else "을"} 누르세요'
+            view.update(action=word, action_on=not ctx.get('busy'))
             self.local.pop('t_wait', None)
         else:
             self.local.setdefault('t_wait', now)
@@ -789,8 +821,47 @@ class Runner:
             view['feeders'] = [dict(id=i, fw=fwm.get(i, '?'), st='ok' if i in L['ok_ids'] else ('bad' if judged else 'wait'),
                                     note=fast.get(i, '')) for i in found]
 
+    # SD 복제 ----------------------------------------------------------
+    def _tick_clone(self, ctx, now, view, dec, st):
+        L = self.local
+        L.setdefault('phase', 'ready')
+        c = ctx.get('clone') or {}
+        if c.get('running'):                # also a copy that was already running when we connected
+            L['phase'] = 'run'
+        elif L['phase'] == 'run' and c.get('done'):
+            self.info['clone_warn'] = c.get('warn') or ''
+            self.status['clone'] = 'pass'
+            self.goto(self.idx + 1)
+            return
+        elif L['phase'] == 'run':
+            L.update(phase='ready', msg=f'복제 {c.get("phase") or "중단됨"}: {c.get("error") or "Pi가 다시 켜졌을 수 있습니다. 다시 복제하세요"}')
+        if L['phase'] != 'run' and not (ctx.get('connected') and ctx.get('session')):
+            self.goto(0)
+            return
+        if L['phase'] == 'run':
+            gb = lambda b: f'{(b or 0) / 1e9:.1f}'
+            view['say'] = f'복제 중… {c.get("pct") or 0:.0f}%'
+            view['warn'] = '⚠ 끝날 때까지 새 카드와 전원을 빼지 마세요'
+            view['detail'] = c.get('phase', '') + (f'   {gb(c.get("copied"))} / {gb(c.get("used"))} GB' if c.get('copied') else '')
+            view['hint'] = 'Pi와 통신이 안 됩니다. Pi 전원과 LAN 선을 확인하세요.' if ctx.get('clone_lost') else '끝나면 자동으로 다음 화면으로 넘어갑니다.'
+            view['alt'] = '복제 중지'
+        elif L['phase'] == 'scan':
+            view['say'] = '새 카드를 확인하는 중…'
+        else:
+            view['say'] = '새 SD카드를 USB 리더에 넣어 Pi에 꽂고 [복제 시작]'
+            view['hint'] = L.get('msg') or '새 카드 1장만 꽂으세요. 새 카드에 있던 내용은 모두 지워집니다.'
+            view.update(action='복제 시작', action_on=not ctx.get('busy'), alt='끝내기 · 운영 복구')
+
     # 7 ---------------------------------------------------------------
     def _tick_result(self, ctx, now, view, dec, st):
+        if self.clone_only():
+            self.status['result'] = 'pass'
+            warn = self.info.get('clone_warn')
+            view['say'] = '✓ 복제가 끝났습니다. 지금 새 카드를 빼세요'
+            view['warn'] = '⚠ 새 카드를 꽂은 채 Pi를 다시 켜면 부팅이 꼬일 수 있습니다'
+            view['hint'] = '한 장 더 만들려면 [다음 카드 복제 ▶], 모두 끝났으면 [끝내기 · 운영 복구]를 누르세요.' + (f'\n참고: {warn}' if warn else '')
+            view.update(action='다음 카드 복제 ▶', action_on=not ctx.get('busy'), alt='끝내기 · 운영 복구')
+            return
         if self.status['result'] == 'pending' or self.status['result'] == 'running':
             self.status['result'] = 'running'
             if ctx.get('autosave') and not self.saved_path and not self.local.get('saved'):

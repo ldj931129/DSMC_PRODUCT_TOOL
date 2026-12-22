@@ -283,6 +283,8 @@ class App(QMainWindow):
         self.next_flow_t = 0.0
         self.saved_pw = ''             # pi password, memory only, if the user asked to keep it for this run
         self.clone_poll_t = 0.0
+        self.clone_easy = False        # the pending scan / start was asked from the 검사 모드 SD 복제 tab
+        self.clone_lost = False        # the last clone-status call failed
         self.clone_checked = None      # ssh object the clone state was last checked for
         self.can_watch_until = 0.0     # poll CAN results fast right after a job is started
         self.can_starting = False
@@ -776,7 +778,8 @@ class App(QMainWindow):
             b = button(p['tab'])
             b.setObjectName('tab')
             b.setCheckable(True)
-            b.setToolTip(f'{p["name"]} 검사 · CAN {core.CAN_PRESETS[p["preset"]][0] // 1000} kbps / {core.CAN_PRESETS[p["preset"]][1]}%'
+            b.setToolTip('검사 없이 Pi의 SD카드만 새 카드로 복제합니다' if key == 'clone' else
+                         f'{p["name"]} 검사 · CAN {core.CAN_PRESETS[p["preset"]][0] // 1000} kbps / {core.CAN_PRESETS[p["preset"]][1]}%'
                          + (' · 7단계 (보드 · 센서 · 모터 · 급이기)' if key == 'dsmc' else ' · 급이기 보드 통신(브로드캐스트)만'))
             b.clicked.connect(lambda _c=False, k=key: self._easy_product(k))
             tb.addWidget(b)
@@ -901,6 +904,7 @@ class App(QMainWindow):
         h.addWidget(f, 1)
         # results
         f, lay = card('검사 결과')
+        self.e_result_card = f                           # hidden on the SD 복제 tab (nothing is inspected)
         self.e_total = label('')                         # overall verdict: first thing the eye lands on
         self.e_total.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.e_total)
@@ -1053,6 +1057,10 @@ class App(QMainWindow):
         if key == self.easy.product:
             self.e_tabs[key].setChecked(True)
             return
+        if self.clone.get('running') and key != 'clone':
+            QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중입니다.\n복제가 끝난 뒤 바꾸세요.')
+            self._easy_tabs_sync()
+            return
         busy = self.easy.motor_active() or bool(self.can and self.can.get('running')) or self.can_starting
         if busy or (self.easy.items and not self.easy.saved_path):
             if busy:
@@ -1065,12 +1073,14 @@ class App(QMainWindow):
         self.easy.set_product(key)
         core.save_settings(inspect_product=key)
         self._easy_tabs_sync()
-        self.note(f'검사 대상: {easy_flow.PRODUCTS[key]["name"]} (CAN {self.easy.bus_text()})')
+        self.note(f'검사 대상: {easy_flow.PRODUCTS[key]["name"]}' + ('' if key == 'clone' else f' (CAN {self.easy.bus_text()})'))
 
     def _easy_tabs_sync(self):
         for k, b in self.e_tabs.items():
             b.setChecked(k == self.easy.product)
         txt = f'CAN {self.easy.bus_text()}  ·  ' + ('보드 · 센서 · 모터 · 급이기 7단계' if not self.easy.feed_only() else '급이기 보드 통신 검사 (브로드캐스트)')
+        if self.easy.clone_only():
+            txt = '검사 없이 SD카드만 복제'
         if self.e_bus.text() != txt:
             self.e_bus.setText(txt)
 
@@ -1165,6 +1175,7 @@ class App(QMainWindow):
                     install_needed=self._install_needed(), install_error=self.install_err,
                     installing=self.busy_svc == 'install',
                     session=bool(s.get('session')), live=live, state=st, dec=core.decode_state(st) if st else None, can=self.can or {},
+                    clone=self.clone, clone_lost=self.clone_lost,
                     can_running=bool(self.can and self.can.get('running')) or self.can_starting, ip=self.ip.text().strip(),
                     registered=self.registered_ids(), hostname=s.get('hostname', ''), autosave=self.e_autosave.isChecked(),
                     busy=bool(self.busy_svc or self.connecting or getattr(self, 'searching', False)), searching=bool(getattr(self, 'searching', False)))
@@ -1207,6 +1218,13 @@ class App(QMainWindow):
                 self._easy_do('save_csv', ctx)
             if self.easy.saved_path or not self.easy.items:
                 self.easy.next_feeder()
+        elif action == 'clone_scan':
+            self.clone_easy = True
+            self.note('SD 복제: USB 리더 확인…')
+            self.svc_q.put('clone-scan')
+        elif action == 'clone_cancel':
+            if self.clone.get('running'):          # finished meanwhile: nothing to stop
+                self.clone_click()
         elif action == 'restore':
             self.restore()
         elif action == 'next_unit':
@@ -1257,6 +1275,7 @@ class App(QMainWindow):
         for i, lb in enumerate(self.e_steps):           # DEEPFEED has 4 steps: hide the rest
             lb.setVisible(i < len(v['steps']))
         self.e_keys.setVisible(v.get('product', 'dsmc') == 'dsmc')
+        self.e_result_card.setVisible(v.get('product') != 'clone')
         for i, (lb, (name, stt)) in enumerate(zip(self.e_steps, v['steps'])):
             mark, circ, bg, fg, word = chip[stt]
             cur = i == v['current']
@@ -1918,6 +1937,7 @@ class App(QMainWindow):
             QMessageBox.warning(self, core.APP_NAME, '먼저 [검사 시작]을 누르세요.\nSD 복제는 운영 프로그램을 멈춘 상태에서 합니다.')
             return
         self.note('SD 복제: USB 리더 확인…')
+        self.clone_easy = False
         self.svc_q.put('clone-scan')
 
     def _on_clone(self, ssh, action, res, err):
@@ -1926,17 +1946,49 @@ class App(QMainWindow):
         if err is not None or not (res or {}).get('ok'):
             msg = str(err) if err is not None else str((res or {}).get('error'))
             self.note(f'SD 복제 ({action}): {msg}')
-            if action != 'clone-status':
+            if action == 'clone-status':
+                self.clone_lost = True
+            elif self.clone_easy and action != 'clone-cancel':
+                self.easy.clone_stopped(msg)
+            else:
                 QMessageBox.critical(self, core.APP_NAME, f'SD 복제\n\n{msg}')
             return
         was = self.clone
         self.clone = res.get('clone') or {}
+        self.clone_lost = False
         if action == 'clone-scan' and not self.clone.get('running'):
-            self._clone_pick(res)
+            (self._clone_pick_easy if self.clone_easy else self._clone_pick)(res)
         elif action.startswith('clone-start'):
+            if self.clone_easy:
+                self.easy.clone_started()
             self.note(f'SD 복제 시작: /dev/{self.clone.get("dev")}')
         if was.get('running') and not self.clone.get('running'):
-            self._clone_finished()
+            if self.stack.currentIndex() == 0 and self.easy.key() == 'clone':
+                self.note(f'SD 복제 {self.clone.get("phase", "")} {self.clone.get("error", "")}'.strip())     # the tab shows it
+            else:
+                self._clone_finished()
+
+    def _clone_pick_easy(self, res):
+        """검사 모드: no list, no typing. Only goes on when exactly one USB card is plugged in, after one confirmation."""
+        if not self.easy.clone_waiting():          # the operator left the step meanwhile
+            return
+        gb = lambda b: f'{b / 1e9:.1f} GB'
+        cards = [t for t in res['targets'] if t['size']]          # empty slots of a multi-slot reader report 0 bytes
+        if len(cards) != 1:
+            self.easy.clone_stopped('새 카드를 찾지 못했습니다. USB 리더를 다시 꽂고 [복제 시작]을 누르세요.' if not cards else
+                                    f'USB 카드가 {len(cards)}장 꽂혀 있습니다. 새 카드 1장만 남기고 [복제 시작]을 누르세요.')
+            return
+        t = cards[0]
+        if not t['fits']:
+            self.easy.clone_stopped('이 카드는 사용 중이라 쓸 수 없습니다. 다른 카드를 꽂으세요.' if t.get('in_use') else
+                                    f'새 카드 용량이 작습니다 ({gb(t["size"])}). {gb(res["source"]["need"])} 이상인 카드를 꽂으세요.')
+            return
+        pi_os = {'vfat', 'ext4'} <= {p['fstype'] for p in t['parts']}
+        if not self.ask(('⚠ 이 카드에는 라즈베리 OS가 들어 있습니다. 다른 장비의 카드가 아닌지 확인하세요.\n\n' if pi_os else '')
+                        + f'새 카드: {t["model"]} {gb(t["size"])} (/dev/{t["name"]})\n\n이 카드의 내용을 모두 지우고 복제할까요?', warn=True):
+            self.easy.clone_stopped()
+            return
+        self.svc_q.put(f'clone-start-{t["name"]}')
 
     def _clone_pick(self, res):
         src, targets = res['source'], res['targets']

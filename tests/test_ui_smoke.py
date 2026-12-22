@@ -443,6 +443,39 @@ try:
     n2 = len(FakeSsh.actions); n3 = len(asked); app.clone_click(); pump(.6)
     check('wrong device name typed -> warning, nothing started', not any(x.startswith('clone-start') for x in FakeSsh.actions[n2:]) and any('장치 이름이 선택과 다릅니다' in a for a in asked[n3:]))
 
+    # ---- SD clone from 검사 모드 (SD 복제 tab): no list, no typing
+    app.toggle_mode(); FakeSsh.clone = {}; app.clone = {}
+    app.e_tabs['clone'].clicked.fns[0](); pump(.6)
+    check('SD 복제 tab: 4 steps, result card hidden, ready: ' + app.e_say.text(), sum(lb.isVisible() for lb in app.e_steps) == 4 and not app.e_result_card.isVisible() and app.e_action.text() == '복제 시작')
+    _scan = FakeSsh.service
+    def _cards(*cards):
+        def service(self, action):
+            r = _scan(self, action)
+            return dict(r, targets=list(cards)) if action == 'clone-scan' else r
+        FakeSsh.service = service
+    def _start_count(): return sum(x.startswith('clone-start') for x in FakeSsh.actions)
+    _t = lambda n, **k: dict(dict(name=n, model='Reader', size=16e9, fits=True, in_use=[], parts=[]), **k)
+    n = len(asked); n2 = _start_count()
+    for cards, word in (((), '찾지 못했습니다'), ((_t('sda'), _t('sdb')), '2장'), ((_t('sda', size=2e9, fits=False),), '용량이 작습니다'), ((_t('sda', in_use=['/data'], fits=False),), '사용 중')):
+        _cards(*cards); app.e_action.clicked.fns[0](); pump(.7)
+        check(f'clone tab refuses without a popup: {word}', word in app.e_hint.text() and app.e_action.text() == '복제 시작' and len(asked) == n and _start_count() == n2)
+    _ask = app.ask
+    _cards(_t('sdb', parts=[dict(name='sdb1', fstype='vfat'), dict(name='sdb2', fstype='ext4')]), _t('sdc', size=0, fits=False))
+    app.ask = lambda text, warn=False: (asked.append(text), False)[1]
+    app.e_action.clicked.fns[0](); pump(.7)
+    check('one card (empty slot ignored), Pi OS on it -> warned; [No] starts nothing', '라즈베리 OS' in asked[-1] and '/dev/sdb' in asked[-1] and _start_count() == n2 and app.e_action.text() == '복제 시작')
+    app.ask = lambda text, warn=False: (asked.append(text), True)[1]
+    app.e_action.clicked.fns[0](); pump(.7)
+    check('[Yes] -> copies to that card', FakeSsh.actions[-1] in ('clone-start-sdb', 'clone-status', 'status') and _start_count() == n2 + 1 and app.e_alt.text() == '복제 중지')
+    n = len(asked); app.e_tabs['dsmc'].clicked.fns[0](); pump(.2)
+    check('other tabs locked while copying', app.easy.product == 'clone' and 'SD 복제 중' in asked[-1])
+    n = len(asked); pump(5.5)
+    check('done -> 완료 step, no popup: ' + app.e_say.text(), app.easy.key() == 'result' and app.e_action.text() == '다음 카드 복제 ▶' and len(asked) == n)
+    app.e_action.clicked.fns[0](); pump(.5); app.e_action.clicked.fns[0](); pump(.7); app.e_alt.clicked.fns[0](); pump(.7)
+    check('[복제 중지] -> stopped, reason shown: ' + app.e_hint.text(), 'clone-cancel' in FakeSsh.actions and '중지' in app.e_hint.text() and app.e_action.text() == '복제 시작')
+    FakeSsh.service = _scan; app.ask = _ask; del app.ask
+    app.e_tabs['dsmc'].clicked.fns[0](); app.toggle_mode(); pump(.3)
+
     app.duration.setText('1'); app.can_start('listen'); pump(2.5)
     app.can_start('loopback'); pump(1.5)
     bus = '\n'.join(app.bus_log.lines)
