@@ -93,6 +93,16 @@ R.press(); v = tick()
 check('[장비 찾기 · 연결] -> find action (IP auto search)', 'find' in ACTIONS)
 v = tick(searching=True)
 check('while searching: says so, no button', '찾는 중' in v['say'] and not v['action'])
+v = tick(install_needed=True)
+check('brand-new Pi (service key refused, not connected) -> [설치 / 업데이트] in step 1', v['action'] == '설치 / 업데이트' and v['action_on'] and '새 Pi' in v['say'] and '비밀번호' in v['hint'])
+R.press(); tick(install_needed=True)
+check('new Pi: button sends install (not find)', ACTIONS[-1] == 'install')
+v = tick(install_needed=True, installing=True, busy=True)
+check('while installing: says so, button off', '설치하는 중' in v['say'] and not v['action_on'])
+v = tick(install_needed=True, install_error='Pi 비밀번호 인증 실패')
+check('install failed -> says so, offers the button again', '설치하지 못했습니다' in v['say'] and v['action'] == '설치 / 업데이트' and v['action_on'] and '비밀번호' in v['hint'])
+v = tick()
+check('install no longer needed -> back to [장비 찾기 · 연결]', v['action'] == '장비 찾기 · 연결')
 CTX.update(connected=True, rev_ok=False); v = tick()
 check('new / old Pi server -> [설치 / 업데이트] button in the step', '설치 / 업데이트' in v['say'] and v['action'] == '설치 / 업데이트')
 CTX.update(session=True); v = tick()
@@ -286,7 +296,7 @@ for _ in range(20):
 items = {a: c for a, b, c in v['items']}
 check('temp/humidity check off -> not checked at all (no FAIL without sensor)', '온습도 센서' not in items and v['steps'][2][1] == 'pass')
 R.next(); v = tick()
-check('all three sensors off -> step skipped', v['steps'][3][1] == 'skip' and '꺼진 단계' in v['say'])
+check('all three sensors off -> step skipped', v['steps'][3][1] == 'skip' and '꺼 둔 단계' in v['say'])
 R.next(); v = tick(); R.press()
 for _ in range(60):
     v = tick()
@@ -307,4 +317,53 @@ try:
 except ValueError:
     refused = True
 check('a random JSON file is refused', refused)
+# ---- DEEPFEED tabs: same IC, different bus; broadcast search only, same Pi for many boards
+check('products: DSMC tab = 500k/80, DEEPFEED 임신사 = 500k/80, 분만사 = 250k/60',
+      ef.Runner().bus() == ('500000', '80') and ef.Runner(product='feed_g').bus() == ('500000', '80') and ef.Runner(product='feed_f').bus() == ('250000', '60'))
+B.__dict__.update(Board().__dict__); ACTIONS.clear()
+CTX.update(connected=True, rev_ok=True, session=False, live=False)
+R = ef.Runner(cfg, product='feed_f')
+v = tick()
+check('DEEPFEED 분만사: 4 steps, connected Pi -> straight to [검사 시작]: ' + v['say'], [n for n, _ in v['steps']] == ['Pi 연결', '검사 시작', '급이기 통신', '결과 확인'] and v['action'] == '검사 시작' and v['bus'] == '250 kbps / 60%')
+CTX.update(session=True, live=False)            # no STM32 needed for a feeder board
+for _ in range(20):
+    v = tick()
+    if R.status['feeder'] in ('pass', 'fail'):
+        break
+items = {a: (b, c) for a, b, c in v['items']}
+check('DEEPFEED: session without STM32 -> broadcast search, no per-ID read, no fasting: ' + str(items),
+      'feeder_scan' in ACTIONS and 'feeder_read' not in ACTIONS and items.get('급이기 통신') == ('통신 성공', 'PASS') and '급이기 절식' not in items and v['steps'][2][1] == 'pass')
+check('DEEPFEED: found 41,63 listed with FW, CSV text carries the bus', [f['id'] for f in v['feeders']] == [41, 63] and R.info['feeders'].startswith('250 kbps / 60% · 2대 찾음'))
+R.next(); v = tick()
+check('DEEPFEED result: [다음 급이기 검사 ▶] + quiet [검사 끝내기 · 운영 복구]', v['action'] == '다음 급이기 검사 ▶' and v['alt'] == '검사 끝내기 · 운영 복구' and v['overall'] == 'PASS')
+rec = R.record(dict(ip='10.0.0.5'))
+check('DEEPFEED CSV row: kind, bus, verdict, feeder list (no DSMC columns)', rec['검사'] == 'DEEPFEED 분만사' and rec['통신'] == '250 kbps / 60%' and rec['급이기_통신'] == 'PASS 통신 성공' and 'STM32 응답' not in rec)
+R.press(); v = tick()
+check('[다음 급이기 검사 ▶] -> next_feeder action (UI saves, keeps the Pi session)', 'next_feeder' in v['actions'] or 'next_feeder' in ACTIONS)
+R.press_alt(); v = tick()
+check('[검사 끝내기 · 운영 복구] -> next_unit (restore + save + disconnect)', 'next_unit' in ACTIONS)
+R.next_feeder(); ACTIONS.clear(); v = tick(); v = tick()
+check('next board: results cleared, same Pi -> searching again right away', 'feeder_scan' in ACTIONS and R.key() == 'feeder' and not any(st == 'PASS' for _, _, st in v['items']))
+# nothing answers (wrong tab / no feeder): auto re-search 3x, then [재시도], then FAIL
+orig = B.__class__
+def silent_scan():
+    B.can = dict(running=False, rows=[[f'{i} (0x{i:03X})', 'NO RESPONSE', '', '', '', '', '—'] for i in range(1, 256)])
+R = ef.Runner(cfg, product='feed_g'); ACTIONS.clear()
+for _ in range(80):
+    v = tick()
+    if ACTIONS and ACTIONS[-1] == 'feeder_scan':
+        silent_scan(); ACTIONS.append('scanned')
+    if v['action'] == '재시도':
+        break
+check('DEEPFEED: no answer -> searched 4 times, then [재시도]: ' + v['say'], ACTIONS.count('feeder_scan') == 1 + R.AUTO_RETRIES and v['action'] == '재시도' and '임신사 / 분만사' in v['hint'])
+R.press()
+for _ in range(20):
+    v = tick()
+    if ACTIONS[-1] == 'feeder_scan':
+        silent_scan(); ACTIONS.append('scanned')
+    if R.status['feeder'] in ('pass', 'fail'):
+        break
+check('[재시도] still nothing -> 급이기 통신 FAIL', R.status['feeder'] == 'fail' and {a: c for a, b, c in v['items']}['급이기 통신'] == 'FAIL')
+p2 = pathlib.Path(ef.save_csv(R.record(dict(ip='x')), tempfile.mkdtemp(), ef.PRODUCTS['feed_g']['file']))
+check('DEEPFEED CSV goes to its own daily file: ' + p2.name, p2.name.startswith('DEEPFEED_임신사_검사결과_'))
 print(f'\nALL {ok} PASS')

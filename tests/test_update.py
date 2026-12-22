@@ -141,4 +141,13 @@ os.environ.update(_PYI_ARCHIVE_FILE='x', _PYI_PARENT_PROCESS_LEVEL='1', _MEIPASS
 envs = []
 U.start_finish(new, cur, pid=99, popen=lambda a, **k: envs.append(k['env']))
 check('restarted exe gets a clean PyInstaller environment', not any(k.startswith('_PYI_') or k == '_MEIPASS2' for k in envs[0]) and envs[0]['PYINSTALLER_RESET_ENVIRONMENT'] == '1' and 'PATH' in envs[0])
+# ---- TLS: Windows certificate API (truststore) or certifi; a certificate error says what to check
+check('TLS context verifies certificates (truststore or certifi bundle)', U.tls_context().verify_mode == __import__('ssl').CERT_REQUIRED)
+def bad_cert(req, timeout=0):
+    raise urllib.error.URLError(__import__('ssl').SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate'))
+try:
+    U.check_latest(CFG, opener=bad_cert)
+    check('certificate failure raises', False)
+except U.UpdateError as e:
+    check('certificate failure -> readable hint: ' + str(e)[:60], 'HTTPS 인증서 확인 실패' in str(e) and 'github.com' in str(e))
 print(f'\nALL {ok} PASS')

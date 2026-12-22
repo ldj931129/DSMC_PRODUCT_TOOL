@@ -1,0 +1,6 @@
+update.json
+.buildenv/
+build/
+dist/
+*.spec
+__pycache__/

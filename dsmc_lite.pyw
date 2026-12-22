@@ -24,16 +24,21 @@ QMainWindow, #body { background: #f3f5f8; }
 QWidget { font-family: 'Malgun Gothic'; font-size: 10pt; color: #17263c; }
 #header { background: #17263c; }
 #header QLabel { color: #cfd9e6; }
-#title { color: #ffffff; font-size: 16pt; font-weight: bold; }
+#header QLabel#title { color: #ffffff; font-size: 16pt; font-weight: bold; }
+#header QLabel#ver { color: #8fa3bf; font-size: 9.5pt; }
+#header QLabel#chip { background: #24364f; color: #e6edf6; border-radius: 11px; padding: 4px 12px; font-weight: bold; }
+#toolrow { background: #1e2f47; border-top: 1px solid #2c4060; }
+#vsep { background: #3a4f6f; }
+#sep { background: #e6eaf1; max-height: 1px; min-height: 1px; }
 #card { background: #ffffff; border: 1px solid #e1e6ee; border-radius: 12px; }
-#cardTitle { font-size: 12pt; font-weight: bold; }
+#cardTitle { font-size: 12.5pt; font-weight: bold; }
 QPushButton#mini { min-width: 16px; max-width: 16px; min-height: 16px; max-height: 16px; padding: 0; border-radius: 8px; border: 1px solid #a9b3c1; background: #ffffff; color: #2563eb; font-size: 8pt; font-weight: bold; }
 QPushButton#mini:hover { background: #e8efff; border-color: #2563eb; }
 QLabel[info="true"]:hover, #muted[info="true"]:hover { color: #2563eb; }
 QTabWidget::pane { border: none; }
 QTabBar::tab { background: #eef1f5; color: #4a5566; padding: 4px 12px; margin-right: 4px; border-radius: 5px; font-size: 9pt; font-weight: bold; }
 QTabBar::tab:selected { background: #2563eb; color: #ffffff; }
-#muted { color: #6b7686; font-size: 9pt; }
+#muted { color: #5b6678; font-size: 9.5pt; }
 QToolTip { background: #17263c; color: #ffffff; border: 1px solid #0d1726; border-radius: 6px; padding: 6px 8px; font-size: 10pt; }
 #value { font-size: 12pt; font-weight: bold; }
 #mono { font-family: Consolas, 'Malgun Gothic'; font-weight: bold; }
@@ -73,14 +78,19 @@ QPushButton[kind="blue"]:disabled, QPushButton[kind="green"]:disabled, QPushButt
 QPushButton[kind="red"]:disabled { background: #e6b3b3; color: #ffffff; }
 QPushButton[selected="true"] { background: #2563eb; color: white; }
 QPushButton#big { font-size: 14pt; padding: 12px; }
+QPushButton#hero { font-size: 17pt; padding: 16px; border-radius: 10px; }
+QPushButton#tab { background: #ffffff; border: 1px solid #c9cfd8; color: #34465f; padding: 8px 18px; font-size: 11.5pt; }
+QPushButton#tab:hover { border-color: #2563eb; }
+QPushButton#tab:checked { background: #2563eb; border-color: #2563eb; color: #ffffff; }
+QPushButton#quiet { background: #ffffff; border: 1px solid #c9cfd8; color: #34465f; }
+QPushButton#quiet:hover { background: #f3f5f8; border-color: #9fb3d9; }
+QPushButton#quiet:disabled { background: #ffffff; border-color: #e1e6ee; color: #b3bac6; }
+QPushButton#warnline { background: #ffffff; border: 1px solid #d98a00; color: #9a6200; }
+QPushButton#warnline:hover { background: #fff4dc; }
 QTableWidget { background: #ffffff; border: 1px solid #e1e6ee; border-radius: 6px; gridline-color: #eef1f5; font-size: 10pt;
   alternate-background-color: #f7f9fc; selection-background-color: #dbe6ff; selection-color: #17263c; }
 QHeaderView::section { background: #f3f5f8; border: none; border-bottom: 1px solid #e1e6ee; padding: 5px; font-weight: bold; font-size: 9pt; }
 QCheckBox { spacing: 8px; }
-QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #a9b3c1; border-radius: 4px; background: #ffffff; }
-QCheckBox::indicator:hover { border-color: #2563eb; }
-QCheckBox::indicator:checked { background: #2563eb; border-color: #2563eb; }
-QCheckBox::indicator:disabled { background: #eef1f5; border-color: #c9cfd8; }
 QScrollArea { border: none; background: transparent; }
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
 QScrollBar::handle:vertical { background: #c3cad5; border-radius: 4px; min-height: 30px; }
@@ -225,8 +235,8 @@ def card(title=None, info=None):
     f = QFrame()
     f.setObjectName('card')
     lay = QVBoxLayout(f)
-    lay.setContentsMargins(12, 8, 12, 8)
-    lay.setSpacing(5)
+    lay.setContentsMargins(14, 10, 14, 10)
+    lay.setSpacing(6)
     if title:
         lay.addLayout(title_row(title, info, f))
     return f, lay
@@ -261,6 +271,7 @@ class App(QMainWindow):
         self.bench = None
         self.svc = {}
         self.svc_error = ''
+        self.install_err = ''          # last failed install (inspection mode shows it on step 1 and offers the button again)
         self.last_err = ''
         self.state = None
         self.state_t = 0.0
@@ -321,38 +332,83 @@ class App(QMainWindow):
 
         head = QFrame()
         head.setObjectName('header')
-        hl = QHBoxLayout(head)
+        hv = QVBoxLayout(head)
+        hv.setContentsMargins(0, 0, 0, 0)
+        hv.setSpacing(0)
+        # top row (both modes): name · board | connection · update · log · mode switch (always far right)
+        hl = QHBoxLayout()
         hl.setContentsMargins(16, 10, 16, 10)
+        hl.setSpacing(8)
+        hv.addLayout(hl)
         hl.addWidget(label(core.APP_NAME, 'title'))
-        self.subtitle = label('PCB —')
+        hl.addWidget(label(f'v{core.APP_VERSION}', 'ver'))
+        hl.addSpacing(10)
+        self.subtitle = label('PCB —', 'chip')
         hl.addWidget(self.subtitle)
-        hl.addSpacing(24)
-        hl.addWidget(label('보드'))
+        hl.addStretch(1)
+        self.conn_text = label('연결 안 됨', 'chip')
+        hl.addWidget(self.conn_text)
+        hl.addSpacing(6)
+        # tool row (developer mode only): board | Pi connection | Pi tools ... settings
+        self.tool_row = QFrame()
+        self.tool_row.setObjectName('toolrow')
+        tl = QHBoxLayout(self.tool_row)
+        tl.setContentsMargins(16, 7, 16, 7)
+        tl.setSpacing(8)
+        hv.addWidget(self.tool_row)
+
+        def vsep():
+            ln = QFrame()
+            ln.setObjectName('vsep')
+            ln.setFixedWidth(1)
+            ln.setFixedHeight(22)
+            return ln
+        self.board_label = label('보드')
+        tl.addWidget(self.board_label)
         self.board = QComboBox()
         self.board.addItems(['자동 감지', '1.3', '1.8'])
         saved = core.load_settings().get('board', '자동 감지')
         self.board.setCurrentText(saved if saved in ('자동 감지', '1.3', '1.8') else '자동 감지')
         self.board.currentTextChanged.connect(lambda t: core.save_settings(board=t))
-        hl.addWidget(self.board)
+        self.board.setToolTip('DSMC 보드 버전. 보통은 [자동 감지] 그대로 둡니다')
+        tl.addWidget(self.board)
         self.detected = label('')
-        hl.addWidget(self.detected)
-        hl.addSpacing(16)
+        tl.addWidget(self.detected)
+        self.sep1 = vsep()
+        tl.addWidget(self.sep1)
         self.ip_label = label('Pi IP')
-        hl.addWidget(self.ip_label)
+        tl.addWidget(self.ip_label)
         self.ip = QLineEdit(core.load_settings().get('ip', '192.168.0.82'))
         self.ip.setFixedWidth(150)
         self.ip.returnPressed.connect(self.connect_pi)
-        hl.addWidget(self.ip)
+        tl.addWidget(self.ip)
         self.b_connect = button('연결', 'blue')
         self.b_connect.clicked.connect(self.connect_pi)
-        hl.addWidget(self.b_connect)
+        tl.addWidget(self.b_connect)
         self.b_search = button('IP 검색')
-        self.b_search.setToolTip('같은 네트워크 · 이름(dsmcMP2.local) · ARP · IPv6 링크로컬(1:1 직결)로 Pi 찾기')
+        self.b_search.setToolTip('같은 네트워크 · 이름(dsmcMP2.local) · ARP · IPv6 링크로컬(1:1 직결)로 Pi를 찾습니다')
         self.b_search.clicked.connect(self.search_pi)
-        hl.addWidget(self.b_search)
-        self.b_install = button('설치 / 업데이트')
+        tl.addWidget(self.b_search)
+        self.sep2 = vsep()
+        tl.addWidget(self.sep2)
+        self.b_install = button('Pi 설치 / 업데이트')
+        self.b_install.setToolTip('Pi에 검사 프로그램을 설치하거나 최신으로 바꿉니다 (약 1분)')
         self.b_install.clicked.connect(self.install)
-        hl.addWidget(self.b_install)
+        tl.addWidget(self.b_install)
+        self.b_clone = button('SD 복제')
+        self.b_clone.setToolTip('이 Pi의 SD카드를 Pi USB 리더에 꽂은 새 SD카드로 복제합니다 (호스트네임 그대로)\n[검사 시작] 상태에서 사용')
+        self.b_clone.clicked.connect(self.clone_click)
+        tl.addWidget(self.b_clone)
+        tl.addStretch(1)
+        self.b_icfg = button('검사 설정')
+        self.b_icfg.setToolTip('검사 모드에서 할 항목(켜기/끄기)과 판정 기준값 · 파일로 저장/불러오기')
+        self.b_icfg.clicked.connect(self.inspect_settings)
+        tl.addWidget(self.b_icfg)
+        self.b_upd_cfg = button('업데이트 설정')
+        self.b_upd_cfg.setToolTip('툴 업데이트를 받을 GitHub 저장소와 읽기 토큰')
+        self.b_upd_cfg.clicked.connect(self.update_settings)
+        tl.addWidget(self.b_upd_cfg)
+
         self.log_win = QWidget()                  # log: its own window, opened with [로그]
         self.log_win.setWindowTitle(f'{core.APP_NAME} — 작업 로그')
         self.log_win.resize(860, 420)
@@ -361,41 +417,26 @@ class App(QMainWindow):
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
         lv.addWidget(self.log)
+        self.b_update = button('업데이트 확인')
+        self.b_update.setToolTip('GitHub에서 툴 새 버전을 확인하고 받습니다 (받으면 프로그램이 다시 켜짐)')
+        self.b_update.clicked.connect(self.update_click)
+        hl.addWidget(self.b_update)
         self.b_logwin = button('로그')
-        self.b_logwin.setToolTip('작업 로그 창 열기 (연결·검사·모터·CAN 기록, CAN 프레임 상세)')
+        self.b_logwin.setToolTip('작업 로그 창 열기 (연결 · 검사 · 모터 · CAN 기록)')
         self.b_logwin.clicked.connect(self.show_log)
-        self.b_icfg = button('검사 설정')
-        self.b_icfg.setToolTip('검사 모드에서 할 항목(켜기/끄기)과 판정 기준값 설정 · 파일로 저장/불러오기')
-        self.b_icfg.clicked.connect(self.inspect_settings)
-        self.b_icfg.setVisible(False)            # developer mode only
+        hl.addWidget(self.b_logwin)
         self.b_mode = button('개발자 모드')
         self.b_mode.setToolTip('검사 모드 ↔ 개발자 모드(상세 화면) 전환')
         self.b_mode.clicked.connect(self.toggle_mode)
-        self.b_clone = button('SD 복제')
-        self.b_clone.setToolTip('이 Pi의 SD카드를 Pi USB 리더에 꽂은 새 SD카드로 복제 (호스트네임 그대로)\n[검사 시작] 상태에서 사용')
-        self.b_clone.clicked.connect(self.clone_click)
-        hl.addWidget(self.b_clone)
-        self.b_update = button('업데이트 확인')
-        self.b_update.setToolTip('회사 GitHub에서 새 버전 확인 · 받기 (받으면 프로그램이 다시 켜짐)')
-        self.b_update.clicked.connect(self.update_click)
-        self.b_upd_cfg = button('업데이트 설정')
-        self.b_upd_cfg.setToolTip('업데이트를 받을 GitHub 저장소와 읽기 토큰')
-        self.b_upd_cfg.clicked.connect(self.update_settings)
-        hl.addWidget(self.b_logwin)
-        hl.addWidget(self.b_icfg)
-        hl.addWidget(self.b_update)
-        hl.addWidget(self.b_upd_cfg)
         hl.addWidget(self.b_mode)
-        self.conn_text = label('연결 안 됨')
-        hl.addSpacing(10)
-        hl.addWidget(self.conn_text)
-        hl.addStretch(1)
         outer.addWidget(head)
-        self.dev_head = (self.ip_label, self.ip, self.b_connect, self.b_search, self.b_install, self.b_clone, self.b_upd_cfg)
-        for w in self.dev_head:                   # 검사 모드 starts first: line workers only see the centre buttons
+        # developer-only controls; 검사 모드 starts first, so line workers only see the centre buttons
+        self.dev_head = (self.tool_row, self.board_label, self.board, self.detected, self.sep1, self.ip_label, self.ip, self.b_connect, self.b_search,
+                         self.sep2, self.b_install, self.b_clone, self.b_icfg, self.b_upd_cfg)
+        for w in self.dev_head:
             w.setVisible(False)
-        self.banner = QLabel('연결 안 됨 — 아래 [장비 찾기 · 연결]')
-        self.banner.setStyleSheet('font-size:12pt; font-weight:bold; padding:8px 16px; background:#e8ecf2; color:#17263c;')
+        self.banner = QLabel('연결된 장비 없음  ·  아래 [장비 찾기 · 연결]을 누르세요')
+        self.banner.setStyleSheet('font-size:12.5pt; font-weight:bold; padding:9px 18px; background:#e8ecf2; color:#17263c;')
         outer.addWidget(self.banner)
         self.clone_bar = QProgressBar()          # SD clone progress (only while a clone runs)
         self.clone_bar.setObjectName('clone')
@@ -406,7 +447,7 @@ class App(QMainWindow):
 
         self.stack = QStackedWidget()           # page 0: easy inspection, page 1: developer screen
         outer.addWidget(self.stack, 1)
-        self.easy = easy_flow.Runner(core.load_settings().get('inspect'))
+        self.easy = easy_flow.Runner(core.load_settings().get('inspect'), core.load_settings().get('inspect_product', 'dsmc'))
         self.stack.addWidget(self._build_easy())
         body = QWidget()
         bl = QVBoxLayout(body)
@@ -565,7 +606,7 @@ class App(QMainWindow):
         self.repeat = QLineEdit('1')
         self.duration = QLineEdit('10')
         self.can_tips = tips = {
-            '프리셋': '축사 종류별 CAN 설정 묶음. 고르면 속도·Sample이 자동으로 맞춰짐 (임신사 500k/80%, 분만사 250k/60%). 수동이면 직접 선택',
+            '프리셋': '축사 종류별 CAN 설정 묶음. 고르면 속도·Sample이 자동으로 맞춰짐 (DSMC · 임신사 500k/80%, GATEWAY · 분만사 250k/60%). 수동이면 직접 선택. 검사 모드는 검사 탭이 정한 값을 씀',
             '속도': 'CAN 통신 속도(초당 비트). 급이기와 같아야 통신됨. 500000 = 500 kbps',
             'ID 시작': '[급이기 검색]에서 찾아볼 급이기 CAN ID 범위의 시작 (1~255)',
             'Sample %': '한 비트 시간 중 0/1을 읽는 위치. 급이기 설정과 같아야 함 (프리셋이 맞춰줌)',
@@ -723,19 +764,50 @@ class App(QMainWindow):
     # ------------------------------------------------------------------ easy inspection mode
     def _build_easy(self):
         page = QWidget()
-        h = QHBoxLayout(page)
-        h.setContentsMargins(10, 8, 10, 8)
+        pv = QVBoxLayout(page)
+        pv.setContentsMargins(10, 8, 10, 8)
+        pv.setSpacing(8)
+        # what is inspected: one tab per product (DEEPFEED boards: same IC, different bus speed)
+        tb = QHBoxLayout()
+        tb.setSpacing(6)
+        tb.addWidget(label('검사 대상', 'muted'))
+        self.e_tabs = {}
+        for key, p in easy_flow.PRODUCTS.items():
+            b = button(p['tab'])
+            b.setObjectName('tab')
+            b.setCheckable(True)
+            b.setToolTip(f'{p["name"]} 검사 · CAN {core.CAN_PRESETS[p["preset"]][0] // 1000} kbps / {core.CAN_PRESETS[p["preset"]][1]}%'
+                         + (' · 7단계 (보드 · 센서 · 모터 · 급이기)' if key == 'dsmc' else ' · 급이기 보드 통신(브로드캐스트)만'))
+            b.clicked.connect(lambda _c=False, k=key: self._easy_product(k))
+            tb.addWidget(b)
+            self.e_tabs[key] = b
+        self.e_bus = label('', 'muted')
+        tb.addSpacing(8)
+        tb.addWidget(self.e_bus)
+        tb.addStretch(1)
+        pv.addLayout(tb)
+        h = QHBoxLayout()
         h.setSpacing(10)
+        pv.addLayout(h, 1)
         # steps
-        f, lay = card('불량 검사 순서')
+        f, lay = card('검사 순서')
+        self.e_prog_text = label('', 'muted')            # "3 / 7 단계" + thin progress bar
+        lay.addWidget(self.e_prog_text)
+        self.e_prog = QProgressBar()
+        self.e_prog.setRange(0, len(easy_flow.STEPS))
+        self.e_prog.setTextVisible(False)
+        lay.addWidget(self.e_prog)
+        lay.addSpacing(6)
         self.e_steps = []
         for _k, name in easy_flow.STEPS:
             lb = label(name)
-            lb.setMinimumHeight(40)
+            lb.setMinimumHeight(44)
             lay.addWidget(lb)
             self.e_steps.append(lb)
         lay.addStretch(1)
-        f.setFixedWidth(290)
+        self.e_keys = label('Esc = 모터 즉시 정지', 'muted')
+        lay.addWidget(self.e_keys)
+        f.setFixedWidth(280)
         h.addWidget(f)
         # current step
         f, lay = card()
@@ -744,7 +816,7 @@ class App(QMainWindow):
         self.e_title = label('')
         self.e_title.setStyleSheet('font-size:24pt; font-weight:bold;')
         self.e_say = label('', wrap=True)
-        self.e_say.setStyleSheet('font-size:16pt; font-weight:bold; color:#34465f;')
+        self.e_say.setStyleSheet('font-size:16pt; font-weight:bold; color:#22344d;')
         for w in (self.e_kicker, self.e_title, self.e_say):
             lay.addWidget(w)
         self.e_warn = label('', wrap=True)              # motor step: safety line, yellow box
@@ -774,33 +846,53 @@ class App(QMainWindow):
         self.e_feeders_box.setWidget(self.e_feeders)
         lay.addWidget(self.e_feeders_box)
         self.e_hint = label('', wrap=True)
-        self.e_hint.setStyleSheet('background:#f6f8fb; border-radius:8px; padding:10px 12px; color:#4a5566; font-size:11pt;')
+        self.e_hint.setStyleSheet('background:#f3f6fb; border-radius:8px; padding:10px 14px; color:#3d4a5e; font-size:11.5pt;')
         lay.addWidget(self.e_hint)
         lay.addStretch(1)
-        self.e_action = button('', 'blue', big=True)
+        self.e_action = button('', 'blue', big=True)     # THE button of the step: always here, always blue
+        self.e_action.setObjectName('hero')
+        self.e_action.setMinimumHeight(64)
         self.e_action.clicked.connect(lambda: self.easy.press())
         lay.addWidget(self.e_action)
-        fr = QHBoxLayout()                       # feeder step: fasting ON / OFF
+        self.e_alt = button('')                          # quiet second choice (DEEPFEED result: finish + restore)
+        self.e_alt.setObjectName('quiet')
+        self.e_alt.clicked.connect(lambda: self.easy.press_alt())
+        self.e_alt.setVisible(False)
+        lay.addWidget(self.e_alt)
+        fr = QHBoxLayout()                       # feeder step: fasting ON / OFF (same place as the action button)
+        fr.setSpacing(12)
         self.e_fast_on = button('절식 ON', 'blue', big=True)
         self.e_fast_on.clicked.connect(lambda: self.easy.fasting(True))
-        self.e_fast_off = button('절식 OFF', big=True)
+        self.e_fast_off = button('절식 OFF', 'blue', big=True)
         self.e_fast_off.clicked.connect(lambda: self.easy.fasting(False))
         for b in (self.e_fast_on, self.e_fast_off):
+            b.setObjectName('hero')
+            b.setMinimumHeight(64)
             b.setVisible(False)
             fr.addWidget(b, 1)
         lay.addLayout(fr)
-        nav = QHBoxLayout()
+        lay.addSpacing(6)
+        ln = QFrame()
+        ln.setObjectName('sep')
+        lay.addWidget(ln)
+        nav = QHBoxLayout()                      # small, quiet: only for when something went wrong
+        nav.setSpacing(8)
+        nav.addWidget(label('문제가 있을 때', 'muted'))
         self.e_prev = button('◀ 이전 단계')
+        self.e_prev.setToolTip('바로 앞 단계 화면으로 돌아갑니다')
         self.e_prev.clicked.connect(lambda: self.easy.prev())
         self.e_retry = button('이 단계 다시')
+        self.e_retry.setToolTip('이 단계만 처음부터 다시 검사합니다')
         self.e_retry.clicked.connect(lambda: self.easy.retry())
-        self.e_fail = button('불량 처리하고 넘기기', 'amber')
+        self.e_fail = button('불량 처리하고 넘기기')
         self.e_fail.setToolTip('이 단계를 끝까지 못 할 때만: 남은 항목을 FAIL로 기록하고 다음 단계로')
         self.e_fail.clicked.connect(self._easy_fail)
+        self.e_fail.setObjectName('warnline')
         self.e_next = button('다음 단계 ▶', 'blue')     # the big centre button does this now; kept hidden
         self.e_next.clicked.connect(lambda: self.easy.next())
         self.e_next.setVisible(False)
         for b in (self.e_prev, self.e_retry):
+            b.setObjectName('quiet')
             nav.addWidget(b)
         nav.addStretch(1)
         nav.addWidget(self.e_fail)
@@ -809,28 +901,36 @@ class App(QMainWindow):
         h.addWidget(f, 1)
         # results
         f, lay = card('검사 결과')
+        self.e_total = label('')                         # overall verdict: first thing the eye lands on
+        self.e_total.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.e_total)
         self.e_info = label('', 'muted', wrap=True)
         lay.addWidget(self.e_info)
+        ln = QFrame()
+        ln.setObjectName('sep')
+        lay.addWidget(ln)
         self.e_items = label('', wrap=True)
         self.e_items.setTextFormat(Qt.TextFormat.RichText)
         lay.addWidget(self.e_items)
         lay.addStretch(1)
-        self.e_total = label('')
-        self.e_total.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self.e_total)
-        self.e_autosave = QCheckBox('끝나면 CSV 자동 저장')
+        ln = QFrame()
+        ln.setObjectName('sep')
+        lay.addWidget(ln)
+        self.e_autosave = QCheckBox('검사가 끝나면 결과를 자동 저장 (CSV)')
         self.e_autosave.setChecked(bool(core.load_settings().get('autosave', True)))
         self.e_autosave.toggled.connect(lambda on: core.save_settings(autosave=bool(on)))
         lay.addWidget(self.e_autosave)
         rb = QHBoxLayout()
-        self.e_save = button('결과 저장 (CSV)')
-        self.e_save.setToolTip('문서\\DSMC_검사결과\\DSMC_검사결과_날짜.csv 에 한 줄 추가 (엑셀로 열림)')
+        rb.setSpacing(8)
+        self.e_save = button('결과 저장')
+        self.e_save.setToolTip('문서\\DSMC_검사결과\\DSMC_검사결과_날짜.csv 에 한 줄 추가 (엑셀로 열림) — 7단계에서만 누를 수 있습니다')
         self.e_save.clicked.connect(lambda: self.easy.save())
         self.e_restart = button('이 장비 다시 검사')
-        self.e_restart.setToolTip('같은 장비(같은 Pi)를 1단계부터 다시 검사 — 지금 결과는 지워짐')
+        self.e_restart.setToolTip('같은 장비(같은 Pi)를 1단계부터 다시 검사합니다 — 지금 결과는 지워집니다')
         self.e_restart.clicked.connect(self._easy_restart)
-        rb.addWidget(self.e_save)
-        rb.addWidget(self.e_restart)
+        for b in (self.e_save, self.e_restart):
+            b.setObjectName('quiet')
+            rb.addWidget(b, 1)
         lay.addLayout(rb)
         self.e_new_pi = button('다음 장비 검사 ▶', 'blue')   # kept for the code paths; the result step's big centre button does this
         self.e_new_pi.clicked.connect(self._easy_new_pi)
@@ -946,8 +1046,33 @@ class App(QMainWindow):
         return result.get('cfg')
 
     def _easy_fail(self):
-        if self.ask('이 단계의 남은 항목을 불량(FAIL)으로 기록하고 다음 단계로 넘어갑니다.\n계속할까요?'):
+        if self.ask('이 단계의 남은 항목을 불량(FAIL)으로 기록하고 다음 단계로 넘어갑니다.\n\n계속할까요?'):
             self.easy.fail_and_next()
+
+    def _easy_product(self, key):
+        if key == self.easy.product:
+            self.e_tabs[key].setChecked(True)
+            return
+        busy = self.easy.motor_active() or bool(self.can and self.can.get('running')) or self.can_starting
+        if busy or (self.easy.items and not self.easy.saved_path):
+            if busy:
+                QMessageBox.warning(self, core.APP_NAME, '검사가 진행 중입니다.\n지금 단계가 끝난 뒤 바꾸세요.')
+                self._easy_tabs_sync()
+                return
+            if not self.ask(f'검사 대상을 [{easy_flow.PRODUCTS[key]["name"]}](으)로 바꿉니다.\n지금까지 결과(저장 안 됨)는 지워집니다.\n\n계속할까요?'):
+                self._easy_tabs_sync()
+                return
+        self.easy.set_product(key)
+        core.save_settings(inspect_product=key)
+        self._easy_tabs_sync()
+        self.note(f'검사 대상: {easy_flow.PRODUCTS[key]["name"]} (CAN {self.easy.bus_text()})')
+
+    def _easy_tabs_sync(self):
+        for k, b in self.e_tabs.items():
+            b.setChecked(k == self.easy.product)
+        txt = f'CAN {self.easy.bus_text()}  ·  ' + ('보드 · 센서 · 모터 · 급이기 7단계' if not self.easy.feed_only() else '급이기 보드 통신 검사 (브로드캐스트)')
+        if self.e_bus.text() != txt:
+            self.e_bus.setText(txt)
 
     def _easy_restart(self):
         if self.easy.items:
@@ -963,10 +1088,10 @@ class App(QMainWindow):
         if self.busy_svc or self.next_flow or getattr(self, 'searching', False):
             return
         if self.clone.get('running'):
-            QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중입니다. 복제가 끝난 뒤(또는 [복제 중지] 후) 누르세요.')
+            QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중입니다.\n복제가 끝난 뒤(또는 [복제 중지] 후) 다시 누르세요.')
             return
-        if self.easy.overall() == 'RUN' and self.easy.items and self.easy.idx < len(easy_flow.STEPS) - 1:
-            if not self.ask('검사가 끝나지 않았습니다. 지금 결과로 저장하고 다음 장비로 갈까요?'):
+        if self.easy.overall() == 'RUN' and self.easy.items and self.easy.idx < len(self.easy.steps) - 1:
+            if not self.ask('이 장비 검사가 아직 끝나지 않았습니다.\n\n지금까지 결과만 저장하고 다음 장비로 넘어갈까요?'):
                 return
         if self.easy.motor_active():
             self.motor_stop()
@@ -990,7 +1115,7 @@ class App(QMainWindow):
             if self.svc.get('session'):
                 if time.monotonic() - self.next_flow_t > 3 and self.svc_error:
                     self.next_flow = None
-                    QMessageBox.warning(self, core.APP_NAME, f'운영 복구가 되지 않아 다음 장비로 넘어가지 않았습니다.\n\n{self.svc_error.lstrip("!")}\n\n[운영 복구]를 다시 누르세요.')
+                    QMessageBox.warning(self, core.APP_NAME, f'운영 복구에 실패해서 다음 장비로 넘어가지 않았습니다.\n\n{self.svc_error.lstrip("!")}\n\n[다음 장비 검사 ▶]를 다시 누르거나 담당자를 부르세요.')
                 return
             f = self.next_flow = 'save'
         if f == 'save':
@@ -1007,6 +1132,7 @@ class App(QMainWindow):
             self.state = None
             self.svc = {}
             self.svc_error = ''
+            self.install_err = ''
             self.clone = {}
             self.can = {}
             self.connecting = False
@@ -1027,8 +1153,7 @@ class App(QMainWindow):
             self.easy.pending_actions = []
         self.stack.setCurrentIndex(0 if easy else 1)
         self.b_mode.setText('개발자 모드' if easy else '검사 모드')
-        self.b_icfg.setVisible(not easy)
-        for w in self.dev_head:                   # IP / 연결 / IP 검색 / 설치 / SD 복제: developer mode only
+        for w in self.dev_head:                   # board / IP / 연결 / 설치 / SD 복제 / settings: developer mode only
             w.setVisible(not easy)
         self._upd_button()
 
@@ -1037,10 +1162,23 @@ class App(QMainWindow):
         st = self.state if live else None
         s = self.svc or {}
         return dict(now=time.monotonic(), connected=bool(self.ssh and s.get('ok')), rev_ok=s.get('service_revision') == core.REVISION,
+                    install_needed=self._install_needed(), install_error=self.install_err,
+                    installing=self.busy_svc == 'install',
                     session=bool(s.get('session')), live=live, state=st, dec=core.decode_state(st) if st else None, can=self.can or {},
                     can_running=bool(self.can and self.can.get('running')) or self.can_starting, ip=self.ip.text().strip(),
                     registered=self.registered_ids(), hostname=s.get('hostname', ''), autosave=self.e_autosave.isChecked(),
                     busy=bool(self.busy_svc or self.connecting or getattr(self, 'searching', False)), searching=bool(getattr(self, 'searching', False)))
+
+    def _install_needed(self):
+        """Pi reached but our inspection server is not (properly) on it:
+        a new Pi refuses the service key / this PC has no key yet, the last install failed, or an old version answers."""
+        if not self.ssh or self.connecting:
+            return False
+        err = self.svc_error.lstrip('!')
+        if err and ('서비스 키' in err or self.install_err):
+            return True
+        s = self.svc or {}
+        return bool(s) and s.get('service_revision') != core.REVISION and not s.get('session')
 
     def _easy_do(self, action, ctx):
         if action == 'connect':
@@ -1058,12 +1196,17 @@ class App(QMainWindow):
             self.motor_start()
         elif action == 'motor_stop':
             self.motor_stop()
-        elif action == 'feeder_scan':             # developer-mode ID fields stay as they are
-            self.can_start('active', id_range=(1, 255))
+        elif action == 'feeder_scan':             # developer-mode ID / speed fields stay as they are: the tab sets the bus
+            self.can_start('active', id_range=(1, 255), bus=self.easy.bus())
         elif action == 'feeder_read':
-            self.feeder_cmd('read', ids=self.easy.feeder_target)
+            self.feeder_cmd('read', ids=self.easy.feeder_target, bus=self.easy.bus())
         elif action == 'feeder_fasting':          # inspection-mode [절식 ON/OFF]: toggles only the feeders that need it
-            self.feeder_cmd('fasting', confirmed=True, ids=self.easy.feeder_target)
+            self.feeder_cmd('fasting', confirmed=True, ids=self.easy.feeder_target, bus=self.easy.bus())
+        elif action == 'next_feeder':             # DEEPFEED: same Pi, next board
+            if self.easy.items and not self.easy.saved_path:
+                self._easy_do('save_csv', ctx)
+            if self.easy.saved_path or not self.easy.items:
+                self.easy.next_feeder()
         elif action == 'restore':
             self.restore()
         elif action == 'next_unit':
@@ -1077,13 +1220,17 @@ class App(QMainWindow):
                 except Exception:
                     pass
                 folder = (docs + '/DSMC_검사결과') if isinstance(docs, str) and docs else None
+                skey = self._seq_key()
                 if not self.easy.seq:
-                    self.easy.seq = core.seq_next()
-                self.easy.saved_path = easy_flow.save_csv(self.easy.record(ctx), folder)
-                core.seq_commit(self.easy.seq)
+                    self.easy.seq = core.seq_next(key=skey)
+                self.easy.saved_path = easy_flow.save_csv(self.easy.record(ctx), folder, easy_flow.PRODUCTS[self.easy.product]['file'])
+                core.seq_commit(self.easy.seq, key=skey)
                 self.note(f'검사 결과 저장 (순번 {self.easy.seq}): ' + self.easy.saved_path)
             except Exception as e:
-                QMessageBox.critical(self, core.APP_NAME, f'결과 저장 실패\n\n{e}')
+                QMessageBox.critical(self, core.APP_NAME, f'결과를 저장하지 못했습니다.\n\n{e}')
+
+    def _seq_key(self):
+        return 'seq' if self.easy.product == 'dsmc' else 'seq_' + self.easy.product
 
     def _easy_refresh(self):
         try:
@@ -1100,6 +1247,16 @@ class App(QMainWindow):
             return
         chip = {'pass': ('✓', GREEN, '#dff5e7', '#13803f', 'PASS'), 'fail': ('✗', RED, '#fde2e2', '#c62828', 'FAIL'),
                 'skip': ('–', MUTED, '#eef1f5', '#6b7686', '건너뜀'), 'running': (None, BLUE, '#e8efff', BLUE, '◀ 지금'), 'pending': (None, '#c9cfd8', '', MUTED, '')}
+        done = sum(1 for _n, stt in v['steps'] if stt in ('pass', 'fail', 'skip'))
+        prog = f'{done} / {len(v["steps"])} 단계 완료'
+        if self.e_prog_text.text() != prog:
+            self.e_prog_text.setText(prog)
+            self.e_prog.setRange(0, len(v['steps']))
+            self.e_prog.setValue(done)
+        self._easy_tabs_sync()
+        for i, lb in enumerate(self.e_steps):           # DEEPFEED has 4 steps: hide the rest
+            lb.setVisible(i < len(v['steps']))
+        self.e_keys.setVisible(v.get('product', 'dsmc') == 'dsmc')
         for i, (lb, (name, stt)) in enumerate(zip(self.e_steps, v['steps'])):
             mark, circ, bg, fg, word = chip[stt]
             cur = i == v['current']
@@ -1109,7 +1266,7 @@ class App(QMainWindow):
                     + (f'&nbsp;&nbsp;<span style="color:{fg};">{word}</span>' if word else ''))
             if lb.text() != text:
                 lb.setText(text)
-            self._style(lb, f'font-size:12pt; padding:6px 8px; border-radius:8px; background:{"#e8efff" if cur else "transparent"};')
+            self._style(lb, f'font-size:12pt; padding:6px 10px; border-radius:8px; background:{"#e8efff" if cur else "transparent"};')
         for w, t in ((self.e_kicker, v['kicker']), (self.e_title, v['title']), (self.e_say, v['say']), (self.e_detail, v['detail']), (self.e_hint, v['hint'])):
             if w.text() != t:
                 w.setText(t)
@@ -1137,6 +1294,9 @@ class App(QMainWindow):
         self.e_action.setVisible(bool(v['action']))
         self.e_action.setText(v['action'] or '')
         self.e_action.setEnabled(bool(v['action_on']))
+        self.e_alt.setVisible(bool(v.get('alt')))
+        self.e_alt.setText(v.get('alt') or '')
+        self.e_alt.setEnabled(not self.busy_svc and not self.next_flow)
         fast = v.get('fasting')
         for b in (self.e_fast_on, self.e_fast_off):
             b.setVisible(fast is not None)
@@ -1147,28 +1307,33 @@ class App(QMainWindow):
         self.e_fail.setVisible(v['fail_on'])
         self.e_retry.setEnabled(v['current'] >= 2)
         inf = v['info']
-        seq = self.easy.seq or core.seq_next()
-        info = (f'순번 <b style="font-size:13pt;">#{seq}</b> · 오늘 저장 {core.seq_next() - 1}대<br>'
-                f'장비 <b>{inf.get("host") or "—"}</b> · CAN ID <b>{inf.get("canid", "—")}</b><br>'
-                f'STM32 FW <b>{inf.get("fw") or "—"}</b> · PCB <b>{inf.get("pcb", "—")}</b>')
+        skey = self._seq_key()
+        seq = self.easy.seq or core.seq_next(key=skey)
+        head = f'순번 <b style="font-size:14pt; color:#17263c;">#{seq}</b> &nbsp;·&nbsp; 오늘 저장 <b>{core.seq_next(key=skey) - 1}</b>대<br>'
+        if self.easy.feed_only():
+            info = head + (f'검사 <b>{easy_flow.PRODUCTS[self.easy.product]["name"]}</b> &nbsp;·&nbsp; CAN <b>{v["bus"]}</b><br>'
+                           f'검사용 Pi <b>{inf.get("host") or "—"}</b>')
+        else:
+            info = head + (f'장비 <b>{inf.get("host") or "—"}</b> &nbsp;·&nbsp; CAN ID <b>{inf.get("canid", "—")}</b><br>'
+                           f'보드 FW <b>{inf.get("fw") or "—"}</b> &nbsp;·&nbsp; PCB <b>{inf.get("pcb", "—")}</b>')
         self.e_info.setTextFormat(Qt.TextFormat.RichText)
         if self.e_info.text() != info:
             self.e_info.setText(info)
         cc = {'PASS': ('#dff5e7', '#13803f'), 'FAIL': ('#fde2e2', '#c62828'), 'WAIT': ('#fff1d6', '#a66a00'), 'INFO': ('#eef1f5', '#4a5566'), 'SKIP': ('#eef1f5', '#6b7686')}
         word = {'WAIT': '검사 중', 'INFO': '참고', 'SKIP': '건너뜀'}
-        rows = ''.join(f'<tr><td style="padding:5px 4px;">{n}</td><td style="padding:5px 6px; color:#4a5566;">{val}</td>'
-                       f'<td align="right"><span style="background:{cc[stt][0]}; color:{cc[stt][1]}; font-weight:bold;">&nbsp;{word.get(stt, stt)}&nbsp;</span></td></tr>'
-                       for n, val, stt in v['items'])
+        rows = ''.join(f'<tr bgcolor="{"#f7f9fc" if i % 2 else "#ffffff"}"><td style="padding:4px 6px;"><b>{n}</b></td><td style="padding:4px 6px; color:#3d4a5e;">{val}</td>'
+                       f'<td align="right" style="padding:4px 6px;"><span style="background:{cc[stt][0]}; color:{cc[stt][1]}; font-weight:bold;">&nbsp;{word.get(stt, stt)}&nbsp;</span></td></tr>'
+                       for i, (n, val, stt) in enumerate(v['items']))
         html = f'<table width="100%" cellspacing="0" style="font-size:11pt;">{rows}</table>' if rows else '<span style="color:#6b7686;">검사를 진행하면 여기에 결과가 쌓입니다.</span>'
         if self.e_items.text() != html:
             self.e_items.setText(html)
         p_, f_ = v['counts']
         ov = v['overall']
-        total = {'PASS': f'✓ 합격  ·  PASS {p_}', 'FAIL': f'✗ 불합격  ·  FAIL {f_} / PASS {p_}', 'RUN': f'검사 중  ·  PASS {p_} / FAIL {f_}'}[ov]
+        total = {'PASS': f'✓ 합격  ·  PASS {p_}', 'FAIL': f'✗ 불합격  ·  FAIL {f_}  /  PASS {p_}', 'RUN': f'검사 중  ·  PASS {p_}  /  FAIL {f_}'}[ov]
         if self.e_total.text() != total:
             self.e_total.setText(total)
         bg, fg = {'PASS': ('#dff5e7', '#13803f'), 'FAIL': ('#fde2e2', '#c62828'), 'RUN': ('#e8efff', '#2563eb')}[ov]
-        self._style(self.e_total, f'font-size:17pt; font-weight:900; border-radius:10px; padding:12px; background:{bg}; color:{fg};')
+        self._style(self.e_total, f'font-size:17pt; font-weight:900; border-radius:10px; padding:14px; background:{bg}; color:{fg};')
         self.e_save.setEnabled(bool(v['items']) and v['current'] == len(v['steps']) - 1)   # only on 결과 확인
 
     # ---------------------------------------------------------------- self-update (company GitHub Releases)
@@ -1202,7 +1367,7 @@ class App(QMainWindow):
                 self.upd.update(state='error', err=str(err))
                 self.note(f'업데이트 확인 실패: {err}')
                 if not auto:
-                    QMessageBox.warning(self, core.APP_NAME, f'업데이트 확인 실패\n\n{err}')
+                    QMessageBox.warning(self, core.APP_NAME, f'업데이트를 확인하지 못했습니다.\n\n{err}')
             elif updater.is_newer(info['version'], core.APP_VERSION):
                 self.upd.update(state='found', info=info)
                 self.note(f'새 버전 {info["version"]} 있음 (지금 {core.APP_VERSION}) — [⬆ 새 버전] 버튼')
@@ -1243,7 +1408,7 @@ class App(QMainWindow):
             return
         exe = updater.exe_path()
         if exe is None:
-            QMessageBox.information(self, core.APP_NAME, f'새 버전 {info["version"]}이 있습니다.\n소스(RUN.cmd)로 실행 중이라 자동 교체는 안 합니다 — git pull 하세요.')
+            QMessageBox.information(self, core.APP_NAME, f'새 버전 {info["version"]}이 있습니다.\n지금은 소스(RUN.cmd)로 실행 중이라 자동으로 바꾸지 않습니다. 새 소스를 받아 주세요.')
             return
         notes = info.get('notes') or ''
         if not self.ask(f'새 버전 {info["version"]}이 있습니다 (지금 {core.APP_VERSION}).\n\n'
@@ -1262,7 +1427,7 @@ class App(QMainWindow):
                 self.upd.update(state='found', err=str(err))
                 self._upd_button()
                 self.note(f'업데이트 실패: {err}')
-                QMessageBox.warning(self, core.APP_NAME, f'업데이트 실패 — 지금 버전은 그대로입니다.\n\n{err}')
+                QMessageBox.warning(self, core.APP_NAME, f'업데이트하지 못했습니다. 지금 버전은 그대로 쓸 수 있습니다.\n\n{err}')
                 return
             why = self._update_blocked()
             if why:                                       # something started while downloading: keep the file, try again later
@@ -1275,7 +1440,7 @@ class App(QMainWindow):
             except OSError as e:
                 self.upd['state'] = 'found'
                 self._upd_button()
-                QMessageBox.warning(self, core.APP_NAME, f'새 버전을 실행하지 못함: {e}')
+                QMessageBox.warning(self, core.APP_NAME, f'새 버전을 실행하지 못했습니다.\n\n{e}')
                 return
             self.note(f'새 버전 {info["version"]} 설치 — 프로그램을 다시 켭니다')
             self.upd['state'] = 'restarting'
@@ -1299,7 +1464,7 @@ class App(QMainWindow):
         if not ok:
             return
         if repo.strip() and not updater.parse_repo(repo)[1]:
-            QMessageBox.warning(self, core.APP_NAME, '저장소 형식이 틀렸습니다. owner/repo 또는 https://주소/owner/repo')
+            QMessageBox.warning(self, core.APP_NAME, '저장소 형식이 맞지 않습니다.\n예) owner/repo  또는  https://주소/owner/repo')
             return
         tok, ok = QInputDialog.getText(self, core.APP_NAME, '읽기 전용 토큰 (공개 저장소면 비워 두기)\n비워 두고 [OK] = 지금 토큰 유지', QLineEdit.EchoMode.Password)
         if not ok:
@@ -1397,8 +1562,10 @@ class App(QMainWindow):
         r = fn(self, core.APP_NAME, text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         return r == QMessageBox.StandardButton.Yes
 
-    def live(self):
-        return self.bench is not None and self.state is not None and time.monotonic() - self.state_t < 2.0 and bool(self.state.get('ok'))
+    def live(self, need_stm=True):
+        """Bench server answering (and, unless need_stm=False, the STM32 behind it). DEEPFEED tabs only need the CAN side."""
+        fresh = self.bench is not None and self.state is not None and time.monotonic() - self.state_t < 2.0
+        return fresh and (bool(self.state.get('ok')) or not need_stm)
 
     def _style(self, w, css):
         if self._styles.get(id(w)) != css:      # avoid re-applying identical style sheets 5x per second
@@ -1433,6 +1600,7 @@ class App(QMainWindow):
         self.state = None
         self.svc = {}
         self.svc_error = ''
+        self.install_err = ''
         self.conn_text.setText(f'{host} 연결 중…')
         self.connecting = True
         self.busy_since = time.monotonic()
@@ -1441,19 +1609,25 @@ class App(QMainWindow):
     def install(self, auto=False):
         if self.busy_svc:
             return
-        host = self._host()
+        if self.stack.currentIndex() == 0 and self.ssh:
+            host = self.ssh.host      # inspection mode: the Pi found by [장비 찾기 · 연결] (the IP box is hidden there)
+        else:
+            host = self._host()
         if not host:
             return
         if self.svc.get('session'):
-            QMessageBox.warning(self, core.APP_NAME, '검사 중에는 설치 불가 → [운영 복구] 먼저')
+            QMessageBox.warning(self, core.APP_NAME, '검사 중에는 설치할 수 없습니다.\n먼저 [운영 복구]를 누르세요.')
             return
         if auto and self.saved_pw:
             pw = self.saved_pw
         else:
-            pw, ok = QInputDialog.getText(self, core.APP_NAME, f'{host} pi 비밀번호 (파일에 저장 안 함)', QLineEdit.EchoMode.Password)
+            pw, ok = QInputDialog.getText(self, core.APP_NAME,
+                                          f'Pi({host})에 검사 프로그램을 설치합니다.\n\n'
+                                          'Pi 비밀번호 (사용자 pi)를 입력하세요.\n파일에는 저장하지 않습니다.',
+                                          QLineEdit.EchoMode.Password)
             if not ok or not pw:
                 return
-            if not self.saved_pw and self.ask('같은 비밀번호를 프로그램을 끌 때까지 기억할까요?\n(파일에 저장하지 않음 · [다음 장비 검사 ▶] 뒤 새 Pi에 설치가 필요하면 자동으로 사용)'):
+            if not self.saved_pw and self.ask('이 비밀번호를 프로그램을 끌 때까지 기억할까요?\n\n파일에는 저장하지 않습니다. 다음 장비의 새 Pi에 설치가 필요하면 자동으로 사용합니다.'):
                 self.saved_pw = pw
         core.save_settings(ip=host)
         if not self.ssh or self.ssh.host != host:
@@ -1470,9 +1644,9 @@ class App(QMainWindow):
         b = self.chosen_board()
         det = self.svc.get('detected_board')
         if b is None and not det:
-            QMessageBox.warning(self, core.APP_NAME, '보드 자동 감지 실패 → 1.3 / 1.8 직접 선택')
+            QMessageBox.warning(self, core.APP_NAME, '보드 버전을 자동으로 알아내지 못했습니다.\n개발자 모드 위쪽 [보드]에서 1.3 / 1.8을 직접 고르세요.')
             return
-        if b and det and b != det and not self.ask(f'선택 {b} ≠ Pi 설정 {det}\n잘못 고르면 통신 안 되거나 모터가 잠깁니다.\n\n{b}로 진행할까요?', warn=True):
+        if b and det and b != det and not self.ask(f'고른 보드({b})가 Pi 설정({det})과 다릅니다.\n잘못 고르면 통신이 안 되거나 모터가 잠깁니다.\n\n{b}(으)로 진행할까요?', warn=True):
             return
         if not self.safety_ok:
             if not self.ask('운영 프로그램을 멈추고 검사 상태로 전환합니다.\n\n'
@@ -1483,13 +1657,13 @@ class App(QMainWindow):
 
     def restore(self):
         if self.clone.get('running'):
-            QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중 → 끝난 뒤 복구')
+            QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중입니다.\n복제가 끝난 뒤 [운영 복구]를 누르세요.')
             return
         if self.state and self.state.get('motor', {}).get('busy'):
-            QMessageBox.warning(self, core.APP_NAME, '모터 동작 중 → STOP 후 복구')
+            QMessageBox.warning(self, core.APP_NAME, '모터가 돌고 있습니다.\n[STOP]으로 멈춘 뒤 [운영 복구]를 누르세요.')
             return
         if self.can and self.can.get('running'):
-            QMessageBox.warning(self, core.APP_NAME, 'CAN 작업 중 → 중지 후 복구')
+            QMessageBox.warning(self, core.APP_NAME, 'CAN 작업 중입니다.\n[중지]를 누른 뒤 [운영 복구]를 누르세요.')
             return
         self.svc_q.put('restore')
 
@@ -1541,10 +1715,17 @@ class App(QMainWindow):
             if action != 'status' or str(err) != self.last_err:
                 self.note(f'{action}: {err}')
             self.last_err = str(err)
+            if action == 'install':
+                self.install_err = str(err)
+                if '비밀번호' in str(err):
+                    self.saved_pw = ''     # a wrong remembered password must not be reused: the next press asks again
             if action in names:
-                QMessageBox.critical(self, core.APP_NAME, f'{names[action]} 실패\n\n{err}')
+                QMessageBox.critical(self, core.APP_NAME, f'{names[action]} 실패\n\n{err}'
+                                     + ('\n\n비밀번호를 확인하고 [설치 / 업데이트]를 다시 누르세요.' if action == 'install' and '비밀번호' in str(err) else ''))
             return
         self.svc_error = ''
+        if action == 'install':
+            self.install_err = ''
         self.svc = res or {}
         rev = self.svc.get('service_revision')
         self.conn_text.setText(f'{ssh.host} 연결됨' + ('' if rev == core.REVISION else '  ·  업데이트 필요'))
@@ -1689,11 +1870,12 @@ class App(QMainWindow):
         self.ok_title.setText('응답 0')
         self.fail_title.setText('실패 0')
 
-    def can_start(self, mode, id_range=None):
-        if not self.live():
+    def can_start(self, mode, id_range=None, bus=None):
+        if not self.live(need_stm=bus is None):
             return
         start, end = id_range or (self.id_start.text(), self.id_end.text())
-        params = dict(mode=mode, baud=self.baud.currentText(), sample=self.sample.currentText(), start=str(start), end=str(end),
+        baud, sample = bus or (self.baud.currentText(), self.sample.currentText())
+        params = dict(mode=mode, baud=baud, sample=sample, start=str(start), end=str(end),
                       timeout=self.timeout.text(), repeat=self.repeat.text(), duration=self.duration.text(), extra='')
         if mode == 'loopback':
             params.update(start='', end='')
@@ -1723,17 +1905,17 @@ class App(QMainWindow):
     # ------------------------------------------------------------------ SD clone
     def clone_click(self):
         if not self.ssh or not self.svc:
-            QMessageBox.warning(self, core.APP_NAME, '먼저 Pi에 [연결]')
+            QMessageBox.warning(self, core.APP_NAME, '먼저 Pi에 [연결]하세요.')
             return
         if self.clone.get('running'):
             if self.ask('SD 복제를 중지할까요?\n새 카드는 쓸 수 없는 상태가 되고, 다시 복제해야 합니다.', warn=True):
                 self.svc_q.put('clone-cancel')
             return
         if self.svc.get('service_revision') != core.REVISION:
-            QMessageBox.warning(self, core.APP_NAME, 'Pi 업데이트 필요 → [설치 / 업데이트] 먼저')
+            QMessageBox.warning(self, core.APP_NAME, 'Pi 검사 프로그램이 예전 버전입니다.\n먼저 [Pi 설치 / 업데이트]를 누르세요.')
             return
         if not self.svc.get('session'):
-            QMessageBox.warning(self, core.APP_NAME, '먼저 [검사 시작] (운영 프로그램을 멈춘 상태에서 복제)')
+            QMessageBox.warning(self, core.APP_NAME, '먼저 [검사 시작]을 누르세요.\nSD 복제는 운영 프로그램을 멈춘 상태에서 합니다.')
             return
         self.note('SD 복제: USB 리더 확인…')
         self.svc_q.put('clone-scan')
@@ -1863,8 +2045,10 @@ class App(QMainWindow):
         if ids:
             self.feeder_id.setText(core.ids_text(ids))
 
-    def feeder_cmd(self, key, confirmed=False, ids=None):
-        if not self.live():
+    def feeder_cmd(self, key, confirmed=False, ids=None, bus=None):
+        if bus is not None and not self.live(need_stm=False):
+            return
+        if bus is None and not self.live():
             return
         text, need = core.FEEDER_CMDS[key]
         from_field = ids is None             # easy mode passes its own IDs and leaves the developer field alone
@@ -1885,12 +2069,12 @@ class App(QMainWindow):
                 if not 1 <= value <= core.FEEDER_VALUE_MAX:
                     raise ValueError
             except ValueError:
-                QMessageBox.warning(self, core.APP_NAME, f'값은 1~{core.FEEDER_VALUE_MAX} 입니다.')
+                QMessageBox.warning(self, core.APP_NAME, f'값은 1~{core.FEEDER_VALUE_MAX} 사이로 넣으세요.')
                 return
         if confirmed:
             pass
         elif key == 'fasting':
-            if not self.ask(f'급이기 {target} 절식 전환\n(누를 때마다 절식 ↔ 해제)\n\n진행할까요?'):
+            if not self.ask(f'급이기 {target}의 절식 상태를 바꿉니다.\n(누를 때마다 절식 ↔ 해제)\n\n진행할까요?'):
                 return
         elif key != 'read':
             extra = {'feed': '사료가 실제로 나옵니다.', 'eject': '모터가 실제로 돕니다. 손·이물질 확인.'}[key]
@@ -1899,7 +2083,8 @@ class App(QMainWindow):
                 return
         if from_field:
             core.save_settings(feeder_id=str(cid))
-        params = dict(mode='command', baud=self.baud.currentText(), sample=self.sample.currentText(), id=str(cid), cmd=key,
+        baud, sample = bus or (self.baud.currentText(), self.sample.currentText())
+        params = dict(mode='command', baud=baud, sample=sample, id=str(cid), cmd=key,
                       value=value, value_from='feeder' if from_feeder else 'manual', timeout=self.timeout.text())
         if key != 'read':
             params.update(confirm_cmd=key, confirm_id=str(cid))   # only after the dialog above was accepted
@@ -2008,7 +2193,7 @@ class App(QMainWindow):
         bg, fg = colors[kind]
         self.banner.setText(text)
         self.banner.setToolTip(tip)
-        self._style(self.banner, f'font-size:12pt; font-weight:bold; padding:8px 16px; background:{bg}; color:{fg};')
+        self._style(self.banner, f'font-size:12.5pt; font-weight:bold; padding:9px 18px; background:{bg}; color:{fg};')
 
     def _update_banner(self):
         self.clone_bar.setVisible(bool(self.clone.get('running')) and not self.busy_svc)
@@ -2045,17 +2230,24 @@ class App(QMainWindow):
             self._banner(f'🔍 {self.progress_text or "IP 검색 중"}  ({el}초)', 'busy', '같은 공유기와 PC↔Pi 1:1 직결을 모두 찾습니다')
         elif self.connecting:
             self._banner(f'⏳ {self.ssh.host if self.ssh else ""} 연결 중…  {el}초', 'busy')
+        elif self.svc_error and self.stack.currentIndex() == 0 and self._install_needed():
+            host = self.ssh.host if self.ssh else ''
+            if self.install_err:
+                self._banner(f'⚠ {host}  ·  설치 실패 · 아래 [설치 / 업데이트]를 다시 누르세요', 'warn', self.install_err)
+            else:
+                self._banner(f'⚠ {host}  ·  새 Pi입니다. 아래 [설치 / 업데이트]를 누르세요', 'warn',
+                             'Pi에 검사 프로그램이 아직 없습니다. 버튼을 누르고 Pi 비밀번호를 입력하면 약 1분 만에 설치됩니다.')
         elif self.svc_error:
             err = self.svc_error.lstrip('!')
             self._banner('✗ ' + err.splitlines()[0][:90], 'err', err)
         elif not self.ssh or not s:
             if self.stack.currentIndex() == 0:
-                self._banner('연결 안 됨 — 아래 [장비 찾기 · 연결]', 'idle', 'IP는 자동으로 찾습니다 (공유기 · PC 직결)')
+                self._banner('연결된 장비 없음  ·  아래 [장비 찾기 · 연결]을 누르세요', 'idle', 'IP는 자동으로 찾습니다 (공유기 · PC 직결)')
             else:
-                self._banner('연결 안 됨 — IP 입력 후 [연결]', 'idle', 'IP를 모르면 [IP 검색] (PC↔Pi 1:1 직결도 찾음)')
+                self._banner('연결된 장비 없음  ·  IP를 넣고 [연결]  (모르면 [IP 검색])', 'idle', 'IP를 모르면 [IP 검색] (PC↔Pi 1:1 직결도 찾음)')
         elif s.get('service_revision') != core.REVISION:
-            self._banner((f'⚠ {self.ssh.host} · 새 Pi — 아래 버튼을 누르세요' if self.stack.currentIndex() == 0 else
-                          f'⚠ {self.ssh.host} · Pi 업데이트 필요 → ' + ('먼저 [운영 복구], 그다음 [설치 / 업데이트]' if s.get('session') else '[설치 / 업데이트]')), 'warn',
+            self._banner((f'⚠ {self.ssh.host}  ·  새 Pi입니다. 아래 버튼을 누르세요' if self.stack.currentIndex() == 0 else
+                          f'⚠ {self.ssh.host}  ·  Pi 업데이트 필요  →  ' + ('먼저 [운영 복구], 그다음 [Pi 설치 / 업데이트]' if s.get('session') else '[Pi 설치 / 업데이트]')), 'warn',
                          f'Pi 검사 서버 rev {s.get("service_revision")} / 이 프로그램 rev {core.REVISION}')
         elif not s.get('ok'):
             err = str(s.get('error'))
@@ -2064,6 +2256,9 @@ class App(QMainWindow):
             if self.live():
                 self._banner(f'● 검사 중 · {self.ssh.host} · 보드 {s.get("board")} · STM32 OK', 'ok',
                              '운영 프로그램 정지 상태. 끝나면 [운영 복구]')
+            elif self.stack.currentIndex() == 0 and self.easy.feed_only() and self.live(need_stm=False):
+                self._banner(f'● 검사 중 · {self.ssh.host} · {easy_flow.PRODUCTS[self.easy.product]["name"]} · CAN {self.easy.bus_text()}', 'ok',
+                             '급이기 보드 검사: 보드(STM32) 응답은 필요 없음. 모두 끝나면 [검사 끝내기 · 운영 복구]')
             else:
                 self._banner(f'⚠ 검사 중 · STM32 응답 없음 · {self.ssh.host}', 'warn',
                              '보드 선택·UART 배선·STM32 전원 확인. [운영 복구]는 가능')
@@ -2293,7 +2488,7 @@ class App(QMainWindow):
                 self.bench.motor('stop')      # synchronous: sent before the window goes away
             except Exception:
                 pass
-        if self.svc.get('session') and self.upd['state'] != 'restarting' and not self.ask('운영 프로그램이 정지된 상태입니다.\n[운영 복구] 없이 종료할까요?', warn=True):
+        if self.svc.get('session') and self.upd['state'] != 'restarting' and not self.ask('Pi 운영 프로그램이 멈춰 있습니다.\n\n[운영 복구]를 하지 않고 종료할까요?', warn=True):
             event.ignore()
             return
         try:

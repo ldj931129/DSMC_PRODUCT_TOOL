@@ -5,9 +5,9 @@ if not exist .buildenv\Scripts\python.exe (
   py -3 -m venv .buildenv
   if errorlevel 1 goto fail
 )
-.buildenv\Scripts\python.exe -c "import PySide6, paramiko, PyInstaller" >nul 2>nul
+.buildenv\Scripts\python.exe -c "import PySide6, paramiko, PyInstaller, truststore, certifi" >nul 2>nul
 if errorlevel 1 (
-  .buildenv\Scripts\python.exe -m pip install "pyinstaller>=6.9" PySide6-Essentials paramiko
+  .buildenv\Scripts\python.exe -m pip install "pyinstaller>=6.9" PySide6-Essentials paramiko truststore certifi
   if errorlevel 1 goto fail
 )
 REM PyInstaller 6.9+ needed (clean start of the restarted exe after a self-update)
@@ -19,7 +19,7 @@ if errorlevel 1 (
 REM update.json (GitHub repo + read token) is built into the exe when it exists here
 set "EXTRA="
 if exist update.json set "EXTRA=--add-data update.json;."
-.buildenv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --windowed --collect-all paramiko --exclude-module tkinter --name DSMC_PRODUCT_TOOL --add-data "pi;pi" %EXTRA% dsmc_lite.pyw
+.buildenv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --windowed --collect-all paramiko --hidden-import truststore --collect-data certifi --exclude-module tkinter --name DSMC_PRODUCT_TOOL --add-data "pi;pi" %EXTRA% dsmc_lite.pyw
 if errorlevel 1 goto fail
 echo.
 echo EXE: %CD%\dist\DSMC_PRODUCT_TOOL.exe

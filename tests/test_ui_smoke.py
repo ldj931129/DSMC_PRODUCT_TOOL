@@ -56,6 +56,8 @@ class W(metaclass=Meta):
     def setItem(self, r, c, it): self.rows[r][c] = it
     def appendPlainText(self, s): self.lines.append(s)
     def setVisible(self, v): self._vis = bool(v)
+    def setChecked(self, v): self._chk = bool(v)
+    def isChecked(self): return getattr(self, '_chk', False)
     def isVisible(self): return getattr(self, '_vis', True)
     def setValue(self, v): self._val = v
     def value(self): return getattr(self, '_val', 0)
@@ -231,7 +233,7 @@ try:
     # ---- easy inspection mode against the real demo bench
     check('starts in easy mode, [개발자 모드] switches', app.stack.currentIndex() == 0 and app.b_mode.text() == '개발자 모드')
     _csv_dir = tempfile.mkdtemp(); _orig_save = ui.easy_flow.save_csv
-    ui.easy_flow.save_csv = lambda rec, folder=None: _orig_save(rec, _csv_dir)
+    ui.easy_flow.save_csv = lambda rec, folder=None, prefix='DSMC': _orig_save(rec, _csv_dir, prefix)
     app.easy.reset()
     for _ in range(40):
         pump(.25)
@@ -242,6 +244,8 @@ try:
     check('easy: right panel lists results, device info shows hostname', '온습도 센서' in app.e_items.text() and 'dsmc-v18-01' in app.e_info.text())
     check('easy: line worker sees no developer header buttons (IP / 연결 / IP 검색 / 설치 / SD 복제), no small bottom [다음]',
           not any(w.isVisible() for w in app.dev_head) and not app.e_next.isVisible() and app.b_mode.isVisible())
+    check('easy: header tool row + board selector hidden, step progress shown: ' + app.e_prog_text.text(),
+          not app.tool_row.isVisible() and not app.board.isVisible() and app.e_prog_text.text().endswith('단계 완료') and app.conn_text.text() != '')
     check('easy: finished auto step -> big centre [다음 단계 ▶], [결과 저장] off until 결과 확인', app.e_action.isVisible() and app.e_action.text() == '다음 단계 ▶' and not app.e_save.isEnabled())
     app.e_action.clicked.fns[0](); pump(.3)
     check('easy: sensor step asks for ZP with big tiles', app.e_title.text() == '위치 센서' and 'ZP' in app.e_say.text() and app.e_tiles[0].isVisible())
@@ -284,6 +288,34 @@ try:
     check('CAN ID range defaults to 1~255, easy feeder step left it alone', app.id_start.text() == '1' and app.id_end.text() == '255')
     app.easy.next(); pump(.6)
     check('easy: result step auto-saved CSV, one big [다음 장비 검사 ▶], no separate big button', app.easy.saved_path.startswith(_csv_dir) and app.e_action.text() == '다음 장비 검사 ▶' and app.e_title.text() == '결과 확인' and not app.e_new_pi.isVisible())
+    # ---- DEEPFEED tabs (demo Pi, same session): broadcast at the tab's bus speed, next board keeps the session
+    _seen = []
+    _orig_cs = app.bench.can_start
+    app.bench.can_start = lambda params: (_seen.append(dict(params)), _orig_cs(params))[1]
+    app.e_tabs['feed_f'].clicked.fns[0]()                       # unsaved? the result above is saved -> no question
+    pump(.3)
+    check('DEEPFEED 분만사 tab: 4 steps shown, bus label 250 kbps / 60%', app.easy.product == 'feed_f' and app.e_tabs['feed_f'].isChecked()
+          and not app.e_tabs['dsmc'].isChecked() and sum(lb.isVisible() for lb in app.e_steps) == 4 and '250 kbps / 60%' in app.e_bus.text())
+    for _ in range(120):
+        pump(.25)
+        if app.easy.status['feeder'] in ('pass', 'fail'): break
+    v = app.easy.tick(app._easy_ctx()); items = {n: (x, st) for n, x, st in v['items']}
+    check('DEEPFEED 분만사: broadcast sent at 250000 / 60 (developer fields untouched), feeders found: ' + str(items.get('급이기 통신')),
+          _seen and _seen[-1]['baud'] == '250000' and _seen[-1]['sample'] == '60' and app.baud.currentText() == '500000'
+          and items.get('급이기 통신') == ('통신 성공', 'PASS') and '급이기 절식' not in items)
+    app.easy.next(); pump(.6)
+    check('DEEPFEED result: [다음 급이기 검사 ▶] + quiet [검사 끝내기 · 운영 복구], saved to DEEPFEED_분만사 file',
+          app.e_action.text() == '다음 급이기 검사 ▶' and app.e_alt.isVisible() and 'DEEPFEED_분만사_검사결과_' in app.easy.saved_path)
+    _n = len(_seen)
+    app.e_action.clicked.fns[0](); pump(1.0)
+    check('[다음 급이기 검사 ▶]: session kept, back on the feeder step searching again', app.svc.get('session') and app.easy.key() == 'feeder' and len(_seen) > _n)
+    for _ in range(120):
+        pump(.25)
+        if app.easy.status['feeder'] in ('pass', 'fail'): break
+    app.e_tabs['dsmc'].clicked.fns[0](); pump(.3)
+    check('back to the DSMC tab: 7 steps, DSMC feeder step will use 500 kbps / 80%', app.easy.product == 'dsmc' and sum(lb.isVisible() for lb in app.e_steps) == 7 and app.easy.bus() == ('500000', '80'))
+    app.bench.can_start = _orig_cs
+    app.easy.goto(len(app.easy.steps) - 1); pump(.3)          # DSMC result screen again for the production-line test
     # ---- production line: [다음 장비 ▶] = restore -> save -> disconnect -> IP search -> auto connect
     _orig_disc, _orig_ssh = ui.core.discover, ui.core.Ssh
     ui.core.discover = lambda progress=None, **kw: [dict(host='127.0.0.1', pi=True, mac='', name='dsmc-v18-01', banner='raspbian')]
@@ -335,6 +367,54 @@ try:
     app.upd.update(state='idle', info=None); app._upd_button()
     FakeSsh.session = True; app.svc_q.put('status'); pump(1.0)      # back in 검사 상태 for the tests below
     ui.easy_flow.save_csv = _orig_save
+    # ---- 검사 모드: brand-new Pi refuses the service key -> [설치 / 업데이트] + password
+    class NewPiSsh(FakeSsh):
+        host = '10.0.0.77'
+        pw_ok = 'raspberry'
+        installed = False
+        tried = []
+        def service(self, action):
+            if not NewPiSsh.installed:
+                raise RuntimeError('서비스 키 인증 실패: 이 보드에 아직 설치되지 않았습니다. [설치/업데이트]를 실행하세요.')
+            return FakeSsh.service(self, action)
+        def install(self, pw, progress):
+            NewPiSsh.tried.append(pw)
+            if pw != NewPiSsh.pw_ok:
+                raise RuntimeError('Pi 비밀번호 인증 실패')
+            progress(50, '복사'); NewPiSsh.installed = True
+            return FakeSsh.service(self, 'status')
+    _sess = FakeSsh.session; FakeSsh.session = False
+    app.easy.reset(); app.easy.goto(0)
+    _pw = []
+    ui.QInputDialog.getText = staticmethod(lambda p, t, label, *a: (_pw.append(label), (_pw_answer[0], True))[1])
+    _pw_answer = ['wrong']
+    app.saved_pw = ''
+    app.ssh = NewPiSsh(); app.svc = {}; app.svc_error = ''; app.install_err = ''
+    app.svc_q.put('status'); pump(.8)
+    v = app.easy.tick(app._easy_ctx())
+    check('검사 모드 new Pi: step 1 shows [설치 / 업데이트] (was missing): ' + v['say'], v['action'] == '설치 / 업데이트' and v['action_on'])
+    app._update_banner()
+    check('banner tells to press the button: ' + app.banner.text(), '새 Pi' in app.banner.text() and '설치 / 업데이트' in app.banner.text())
+    n = len(asked)
+    app.ask = lambda *a: (asked.append(a[0]), False)[1]
+    app.easy.press()
+    check('press queues install', 'install' in app.easy.pending_actions)
+    for a_ in list(app.easy.pending_actions):
+        app.easy.pending_actions.remove(a_); app._easy_do(a_, app._easy_ctx())
+    pump(.8)
+    check('press -> password dialog for the found Pi: ' + (_pw[-1].splitlines()[0] if _pw else ''), _pw and '10.0.0.77' in _pw[-1] and '비밀번호' in _pw[-1])
+    check('wrong password -> install tried, error kept, remembered pw cleared', NewPiSsh.tried == ['wrong'] and '비밀번호' in app.install_err and app.saved_pw == '')
+    v = app.easy.tick(app._easy_ctx())
+    check('after failure: button again: ' + v['say'], v['action'] == '설치 / 업데이트' and '설치하지 못했습니다' in v['say'])
+    _pw_answer[0] = 'raspberry'
+    app.install(auto=True); pump(1.0)
+    check('second press asks again, right password installs', len(_pw) == 2 and NewPiSsh.tried[-1] == 'raspberry' and NewPiSsh.installed and not app.install_err and not app.svc_error)
+    v = app.easy.tick(app._easy_ctx())
+    check('installed -> step 1 passes to 검사 시작: ' + v['title'], app.easy.status.get('connect') == 'pass')
+    del app.ask
+    FakeSsh.session = _sess
+    app.ssh = FakeSsh(); app.svc_q.put('status'); pump(1.0)
+    QInputDialog.getText = staticmethod(lambda *a: ('', False)); ui.QInputDialog.getText = QInputDialog.getText
     app.easy.reset(); app.toggle_mode()
     check('mode switch -> developer screen', app.stack.currentIndex() == 1 and app.b_mode.text() == '검사 모드')
     check('[검사 설정] only in developer mode', app.b_icfg._props.get('visible', True) is not False)
@@ -421,7 +501,7 @@ try:
     app.board.setCurrentText('1.3'); pump(.3)
     n = len(asked)
     app.enter(); pump(.5)
-    check('manual 1.3 vs detected 1.8 -> confirmation asked', any('Pi 설정 1.8' in a for a in asked[n:]))
+    check('manual 1.3 vs detected 1.8 -> confirmation asked', any('Pi 설정(1.8)' in a for a in asked[n:]))
     check('manual board sends enter-1.3', FakeSsh.actions[-1] == 'enter-1.3')
     app.svc_q.put('restore'); pump(1.0)
     app.board.setCurrentText('자동 감지')
@@ -441,7 +521,7 @@ try:
     long = [x[:30] for x in shown if len(x) > 420 or len(x.strip()) < 8]
     check(f'every item has its own short (i) bubble: {len(shown)} items, too long/empty: {long}', len(shown) >= 45 and len(ui.MINIS) <= 8 and not long
           and any(x.startswith('AUTO') for x in shown) and any('[루프백]' in x for x in shown) and any(x.startswith('응답대기 ms') for x in shown))
-    errors = [a for a in asked if str(a).startswith(('ERROR', 'WARN')) and '1~1000' not in str(a) and 'SD 복제 중' not in str(a) and '장치 이름이 선택과 다릅니다' not in str(a) and '업데이트할 수 없습니다' not in str(a)]
+    errors = [a for a in asked if str(a).startswith(('ERROR', 'WARN')) and '1~1000' not in str(a) and 'SD 복제 중' not in str(a) and '장치 이름이 선택과 다릅니다' not in str(a) and '업데이트할 수 없습니다' not in str(a) and '비밀번호 인증 실패' not in str(a)]
     check('no error dialogs: ' + str(errors), not errors)
     app.show_log()
     check('log opens in its own window from [로그]', 'b_log' not in vars(app) and app.b_logwin.text() == '로그' and app.log.lines)

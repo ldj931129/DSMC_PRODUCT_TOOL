@@ -8,7 +8,7 @@
 import base64, concurrent.futures, hashlib, io, ipaddress, json, os, pathlib, re, shlex, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 
 APP_NAME = 'DSMC PRODUCT TOOL'
-APP_VERSION = '1.9.8'
+APP_VERSION = '1.9.12'
 REVISION = 389                       # Pi server revision this PC tool expects
 BOARDS = ('1.3', '1.8')
 CAN_PROTOCOL = 'deepfeed-app-version-v1'
@@ -67,20 +67,20 @@ def load_settings():
         return {}
 
 
-def seq_next(today=None):
+def seq_next(today=None, key='seq'):
     """Next inspection number of the day (1, 2, 3 ...), kept in the settings so it survives a restart."""
     import datetime
     today = today or datetime.date.today().strftime('%Y%m%d')
-    q = load_settings().get('seq') or {}
+    q = load_settings().get(key) or {}
     return (int(q.get('n', 0)) if q.get('date') == today else 0) + 1
 
 
-def seq_commit(n, today=None):
+def seq_commit(n, today=None, key='seq'):
     import datetime
     today = today or datetime.date.today().strftime('%Y%m%d')
-    q = load_settings().get('seq') or {}
+    q = load_settings().get(key) or {}
     if q.get('date') != today or int(q.get('n', 0)) < n:
-        save_settings(seq=dict(date=today, n=int(n)))
+        save_settings(**{key: dict(date=today, n=int(n))})
 
 
 def save_settings(**kw):
@@ -601,8 +601,8 @@ def ids_text(ids):
 FEEDER_VALUE_MAX = 1000
 
 CAN_PRESETS = {
-    '임신사 500k / 80%': (500000, 80),
-    '분만사 250k / 60%': (250000, 60),
+    'DSMC · 임신사 500k / 80%': (500000, 80),
+    'GATEWAY · 분만사 250k / 60%': (250000, 60),
     '수동': None,
 }
 

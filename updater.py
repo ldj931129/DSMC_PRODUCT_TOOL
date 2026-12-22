@@ -15,7 +15,7 @@ Where to get repo / token (later ones override earlier ones, per field):
   environment DSMC_UPDATE_TOKEN
   A public repo needs no token. A private repo needs a read-only token (fine-grained, this repo only, Contents: Read).
 """
-import hashlib, http.client, json, os, pathlib, re, subprocess, sys, time, urllib.error, urllib.request
+import hashlib, http.client, json, os, pathlib, re, ssl, subprocess, sys, time, urllib.error, urllib.request
 
 DEFAULT_REPO = 'ldj931129/DSMC_PRODUCT_TOOL'   # Public: no token needed. Private: put the read token in update.json (built into the exe)
 ASSET_PREFIX = 'DSMC_PRODUCT_TOOL'
@@ -87,6 +87,47 @@ def _merge_file(cfg, f, name):
         pass
 
 
+# ---------------------------------------------------------------- TLS
+_CTX = None
+
+
+def tls_context():
+    """Certificate check the way Windows itself does it.
+    Plain Python inside the exe only sees the root certificates Windows has already downloaded; on a fresh PC
+    (or behind a company firewall that re-signs HTTPS) that gives CERTIFICATE_VERIFY_FAILED.
+    1) truststore: verify with the Windows certificate API (fetches missing roots, sees company certificates)
+    2) else the system store + the certifi bundle shipped in the exe"""
+    global _CTX
+    if _CTX is not None:
+        return _CTX
+    try:
+        import truststore
+        _CTX = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        return _CTX
+    except Exception:
+        pass
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(certifi.where())
+    except Exception:
+        pass
+    _CTX = ctx
+    return _CTX
+
+
+def urlopen(req, timeout=8):
+    return urllib.request.urlopen(req, timeout=timeout, context=tls_context())
+
+
+def _tls_hint(e):
+    t = str(getattr(e, 'reason', e))
+    if 'CERTIFICATE_VERIFY_FAILED' in t:
+        return (' — HTTPS 인증서 확인 실패. 이 PC에서 브라우저로 https://github.com 이 열리는지 확인하세요'
+                ' (회사 방화벽이 HTTPS를 검사하면 담당자에게 인증서 등록 문의)')
+    return ''
+
+
 # ---------------------------------------------------------------- GitHub
 def _request(url, token, accept='application/vnd.github+json'):
     r = urllib.request.Request(url, headers={'Accept': accept, 'User-Agent': UA, 'X-GitHub-Api-Version': '2022-11-28'})
@@ -108,8 +149,9 @@ def _http_error_text(e, cfg):
     return f'GitHub 오류 {code}'
 
 
-def check_latest(cfg, opener=urllib.request.urlopen, timeout=8):
+def check_latest(cfg, opener=None, timeout=8):
     """-> dict(version, tag, notes, name, url, size, sha256, html) of the newest release, or raises UpdateError."""
+    opener = opener or urlopen
     if not cfg.get('full'):
         raise UpdateError('업데이트 저장소가 설정되지 않음 (개발자 모드 → [업데이트 설정])')
     url = f'{cfg["api"]}/repos/{cfg["full"]}/releases/latest'
@@ -119,7 +161,7 @@ def check_latest(cfg, opener=urllib.request.urlopen, timeout=8):
     except urllib.error.HTTPError as e:
         raise UpdateError(_http_error_text(e, cfg)) from None
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-        raise UpdateError(f'GitHub 연결 실패 (인터넷 / 방화벽 확인): {getattr(e, "reason", e)}') from None
+        raise UpdateError(f'GitHub 연결 실패 (인터넷 / 방화벽 확인): {getattr(e, "reason", e)}' + _tls_hint(e)) from None
     except ValueError:
         raise UpdateError('GitHub 응답이 이상함 (사내 프록시 / 로그인 페이지?)') from None
     assets = d.get('assets') or []
@@ -150,8 +192,9 @@ def check_latest(cfg, opener=urllib.request.urlopen, timeout=8):
                 size=int(a.get('size') or 0), sha256=sha, html=d.get('html_url', ''))
 
 
-def download(info, cfg, dest, progress=lambda pct: None, opener=urllib.request.urlopen, timeout=30):
+def download(info, cfg, dest, progress=lambda pct: None, opener=None, timeout=30):
     """Download the release exe to dest, checking size, SHA256 and the 'MZ' exe header. -> dest path."""
+    opener = opener or urlopen
     if not info.get('sha256'):
         raise UpdateError('릴리스에 SHA256이 없어 받지 않음 (RELEASE.ps1로 올리면 자동으로 들어갑니다)')
     dest = pathlib.Path(dest)
@@ -185,7 +228,7 @@ def download(info, cfg, dest, progress=lambda pct: None, opener=urllib.request.u
             part.unlink()
         except OSError:
             pass
-        raise UpdateError(f'받기 실패: {getattr(e, "reason", e)}') from None
+        raise UpdateError(f'받기 실패: {getattr(e, "reason", e)}' + _tls_hint(e)) from None
     problem = ''
     if info.get('size') and n != info['size']:
         problem = f'크기 불일치 ({n} / {info["size"]} bytes)'
