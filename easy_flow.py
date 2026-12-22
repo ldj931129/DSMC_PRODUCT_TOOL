@@ -10,6 +10,21 @@ import lite_core as core
 
 STEPS = [('connect', 'Pi 연결'), ('enter', '검사 시작'), ('auto', '기본 자동 점검'), ('sensors', '위치 센서'),
          ('motor', '모터 CW · CCW'), ('feeder', '급이기 통신'), ('result', '결과 확인')]
+FEED_STEPS = [('connect', 'Pi 연결'), ('enter', '검사 시작'), ('feeder', '급이기 통신'), ('result', '결과 확인')]
+CLONE_STEPS = [('connect', 'Pi 연결'), ('enter', '복제 준비'), ('clone', 'SD 복제'), ('result', '완료')]
+# What is inspected. DEEPFEED boards carry the same CAN IC on both farms; only the bus speed / sample point differ.
+#   dsmc   : DSMC board + Pi (its feeders = DEEPFEED 임신사, 500 kbps / 80 %)
+#   feed_g : DEEPFEED 임신사 board alone (DSMC bus, 500 kbps / 80 %)
+#   feed_f : DEEPFEED 분만사 board alone (GATEWAY bus, 250 kbps / 60 %)
+#   clone  : no inspection, only copies the Pi's SD card (preset unused)
+PRODUCTS = {
+    'dsmc': dict(name='DSMC', tab='DSMC 보드', preset='DSMC · 임신사 500k / 80%', steps=STEPS, file='DSMC', unit='장비'),
+    'feed_g': dict(name='DEEPFEED 임신사', tab='DEEPFEED 임신사', preset='DSMC · 임신사 500k / 80%', steps=FEED_STEPS,
+                   file='DEEPFEED_임신사', unit='급이기'),
+    'feed_f': dict(name='DEEPFEED 분만사', tab='DEEPFEED 분만사', preset='GATEWAY · 분만사 250k / 60%', steps=FEED_STEPS,
+                   file='DEEPFEED_분만사', unit='급이기'),
+    'clone': dict(name='SD 복제', tab='SD 복제', preset='DSMC · 임신사 500k / 80%', steps=CLONE_STEPS, file='SD_복제', unit='카드'),
+}
 SENSORS = [(1, 'ZP', '원점'), (2, 'SP', '시작 위치'), (3, 'EP', '끝 위치')]
 ITEM_ORDER = [('stm', 'STM32 응답'), ('fw', 'FW 버전'), ('pwr', '모터 전원 감지'), ('prot', '보호 플래그'), ('loop', 'CAN 칩 (루프백)'),
               ('canid', 'CAN ID (DIP)'), ('env', '온습도 센서'), ('zp', 'ZP 센서'), ('sp', 'SP 센서'),
@@ -62,10 +77,38 @@ def load_cfg_file(path):
 
 
 class Runner:
-    def __init__(self, cfg=None):
+    def __init__(self, cfg=None, product='dsmc'):
         self.cfg = make_cfg(cfg)
         self.next_cfg = None
+        self.product = product if product in PRODUCTS else 'dsmc'
         self.reset()
+
+    # ---------------------------------------------------------------- what is inspected
+    @property
+    def steps(self):
+        return PRODUCTS[self.product]['steps']
+
+    def feed_only(self):
+        """DEEPFEED board inspection: Pi connection + CAN broadcast search only."""
+        return self.product.startswith('feed_')
+
+    def clone_only(self):
+        """SD 복제 tab: no inspection items, no CSV."""
+        return self.product == 'clone'
+
+    def bus(self):
+        """(baud, sample %) this inspection always uses, whatever the developer-mode CAN fields say."""
+        b, smp = core.CAN_PRESETS[PRODUCTS[self.product]['preset']]
+        return str(b), str(smp)
+
+    def bus_text(self):
+        b, smp = self.bus()
+        return f'{int(b) // 1000} kbps / {smp}%'
+
+    def set_product(self, product):
+        if product in PRODUCTS and product != self.product:
+            self.product = product
+            self.reset()
 
     def set_cfg(self, cfg):
         """New settings apply now if nothing was checked yet, otherwise from the next [처음부터]."""
@@ -77,6 +120,8 @@ class Runner:
         return False
 
     def on(self, key):
+        if self.feed_only():                # DEEPFEED: communication only (the IC has nothing else to check)
+            return key == 'feeder'
         return self.cfg['items'].get(key, True)
 
     # ---------------------------------------------------------------- control
@@ -84,7 +129,7 @@ class Runner:
         if getattr(self, 'next_cfg', None):
             self.cfg, self.next_cfg = self.next_cfg, None
         self.idx = 0
-        self.status = {k: 'pending' for k, _ in STEPS}
+        self.status = {k: 'pending' for k, _ in self.steps}
         self.items = {}                 # key -> (value, 'PASS' | 'FAIL' | 'WAIT' | 'INFO' | 'SKIP')
         self.local = {}
         self.pending_actions = []
@@ -96,7 +141,7 @@ class Runner:
         self.t_step = None
 
     def key(self):
-        return STEPS[self.idx][0]
+        return self.steps[self.idx][0]
 
     def _start_step(self, now):
         self.local = {}
@@ -107,7 +152,7 @@ class Runner:
             self.items.pop(item, None)
 
     def goto(self, i):
-        self.idx = max(0, min(len(STEPS) - 1, i))
+        self.idx = max(0, min(len(self.steps) - 1, i))
         self.t_step = None
 
     def next(self):
@@ -167,8 +212,42 @@ class Runner:
         elif k == 'feeder' and self.local.get('phase') == 'wait_retry':
             self.local.update(phase='read', manual=True)
             self.local.pop('read_t', None)
+        elif k == 'feeder' and self.local.get('phase') == 'wait_rescan':
+            self.local.update(phase='scan', manual=True)
+            self.local.pop('scan_t', None)
+        elif k == 'clone' and self.local.get('phase') == 'ready':
+            self.local.update(phase='scan', msg='')
+            self.pending_actions.append('clone_scan')
+        elif k == 'result' and self.clone_only():
+            self.reset()                                 # [다음 카드 복제 ▶] = same Pi, back to the copy step
+        elif k == 'result' and self.feed_only():
+            self.pending_actions.append('next_feeder')   # [다음 급이기 검사 ▶] = save, keep the Pi session, search again
         elif k == 'result':
             self.pending_actions.append('next_unit')     # [다음 장비 검사 ▶] = restore + save + disconnect, wait for the next board
+
+    def press_alt(self):
+        """The quiet second button under the big one (DEEPFEED result: finish = restore + save + disconnect)."""
+        if self.key() == 'clone' and self.local.get('phase') == 'run':
+            self.pending_actions.append('clone_cancel')
+        elif self.key() == 'clone' or (self.key() == 'result' and (self.feed_only() or self.clone_only())):
+            self.pending_actions.append('next_unit')
+
+    # SD 복제: the UI reports back what the Pi answered
+    def clone_waiting(self):
+        return self.key() == 'clone' and self.local.get('phase') == 'scan'
+
+    def clone_started(self):
+        if self.clone_waiting():
+            self.local['phase'] = 'run'
+
+    def clone_stopped(self, msg=''):
+        """No card / refused / answered [아니요]: back to the start button, with the reason."""
+        if self.clone_waiting():
+            self.local.update(phase='ready', msg=msg)
+
+    def next_feeder(self):
+        """DEEPFEED: same Pi, next board -> clear the results and go straight back to the broadcast search."""
+        self.reset()
 
     def fasting(self, on):
         """[절식 ON] / [절식 OFF] on the feeder step: goes to the feeders that passed the communication check."""
@@ -194,6 +273,11 @@ class Runner:
         return sts.count('PASS'), sts.count('FAIL')
 
     def record(self, ctx):
+        if self.feed_only():
+            v, stt = self.items.get('feeder', ('', ''))
+            return dict(순번=self.seq or '', 시각=datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 검사=PRODUCTS[self.product]['name'],
+                        통신=self.bus_text(), 검사_Pi=self.info.get('host', ''), IP=ctx.get('ip', ''), 종합=self.overall(),
+                        급이기_통신=f'{stt} {v}'.strip(), **{'급이기 CAN ID · FW': self.info.get('feeders', '')})
         row = dict(순번=self.seq or '', 시각=datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 호스트네임=self.info.get('host', ''),
                    IP=ctx.get('ip', ''), PCB=self.info.get('pcb', ''), FW=self.info.get('fw', ''), CAN_ID=self.info.get('canid', ''),
                    종합=self.overall())
@@ -216,24 +300,26 @@ class Runner:
             self.info.update(pcb=f'V{dec.get("board") or "?"}', fw=core.fw_text(dec['fw']) if dec.get('fw') else '', canid=str(r[19] & 0xFF))
         if ctx.get('hostname'):
             self.info['host'] = ctx['hostname']
-        view = dict(kicker=f'{self.idx + 1} / {len(STEPS)} 단계', title=STEPS[self.idx][1], say='', tiles=[], detail='', hint='', feeders=[], warn='',
+        view = dict(kicker=f'{self.idx + 1} / {len(self.steps)} 단계', title=self.steps[self.idx][1], say='', tiles=[], detail='', hint='', feeders=[], warn='', alt=None,
                     action='', action_on=False, next_on=self.status[k] in ('pass', 'fail', 'skip'), fail_on=False, prev_on=self.idx > 0)
         idx0 = self.idx
         if k in STEP_ITEMS and not any(self.on(i) for i in STEP_ITEMS[k]):
             self.status[k] = 'skip'
-            view['say'] = '검사 설정에서 꺼진 단계입니다 — 아래 [다음 단계 ▶]'
+            view['say'] = '검사 설정에서 꺼 둔 단계입니다. [다음 단계 ▶]를 누르세요'
         else:
             getattr(self, '_tick_' + k)(ctx, now, view, dec, st)
         if self.idx != idx0 and ctx.get('_depth', 0) < 3:     # moved on by itself: show the new step right away
             return self.tick(dict(ctx, _depth=ctx.get('_depth', 0) + 1))
         view['actions'], self.pending_actions = self.pending_actions, []
-        view['steps'] = [(name, self.status[key]) for key, name in STEPS]
+        view['steps'] = [(name, self.status[key]) for key, name in self.steps]
         view['current'] = self.idx
         view['items'] = [(LABEL[key], self.items[key][0], self.items[key][1]) for key, _ in ITEM_ORDER if key in self.items]
         view['overall'] = self.overall()
         view['counts'] = self.counts()
         view['info'] = dict(self.info)
-        view['next_on'] = self.status[self.key()] in ('pass', 'fail', 'skip') and self.idx < len(STEPS) - 1
+        view['product'] = self.product
+        view['bus'] = self.bus_text()
+        view['next_on'] = self.status[self.key()] in ('pass', 'fail', 'skip') and self.idx < len(self.steps) - 1
         # a finished step always shows ONE big centre button to go on (no small bottom [다음] in 검사 모드)
         self.local['press_next'] = bool(view['next_on'] and not view['action'])
         if self.local['press_next']:
@@ -242,33 +328,51 @@ class Runner:
 
     # 1 ---------------------------------------------------------------
     def _tick_connect(self, ctx, now, view, dec, st):
-        if ctx.get('connected') and ctx.get('rev_ok'):
+        if ctx.get('connected') and ctx.get('rev_ok') and not ctx.get('install_needed'):
             self.status['connect'] = 'pass'
             self.goto(self.idx + 1)
             return
-        if ctx.get('connected') and not ctx.get('rev_ok'):
-            view['say'] = 'Pi 프로그램 업데이트가 필요합니다'
+        # install needed: an old version answers (connected, wrong rev) OR a brand-new Pi refuses the service key
+        if ctx.get('install_needed') or (ctx.get('connected') and not ctx.get('rev_ok')):
+            view['say'] = 'Pi 검사 프로그램을 업데이트해야 합니다'
             if ctx.get('session'):          # an old bench session blocks the install: restore first
-                view['say'] = '이전 검사가 끝나지 않았습니다 → 먼저 [운영 복구]'
-                view['hint'] = '이전 검사 세션이 Pi에 남아 있어 설치가 막혀 있습니다. [운영 복구]를 누른 뒤 위 [설치 / 업데이트]를 누르세요.'
+                view['say'] = '이전 검사가 끝나지 않았습니다. 먼저 [운영 복구]를 누르세요'
+                view['hint'] = 'Pi에 이전 검사 상태가 남아 있어 설치할 수 없습니다. [운영 복구]가 끝나면 이 자리에 [설치 / 업데이트] 버튼이 나옵니다.'
                 view.update(action='운영 복구', action_on=not ctx.get('busy'))
                 self.local['restore_first'] = True
             else:
                 self.local.pop('restore_first', None)
                 self.local['need_install'] = True
-                view['say'] = '새 Pi입니다 — [설치 / 업데이트]를 누르세요'
-                view['hint'] = '검사 프로그램을 Pi에 설치합니다 (약 1분).\n비밀번호 창이 뜨면 담당자에게 문의 — 한 번 "기억"하면 다음 장비부터 자동입니다.'
+                if ctx.get('installing'):
+                    view['say'] = 'Pi에 검사 프로그램을 설치하는 중… (약 1분)'
+                    view['hint'] = '끝나면 자동으로 다음 단계로 넘어갑니다. 전원과 LAN 선을 빼지 마세요.'
+                elif ctx.get('install_error'):
+                    view['say'] = '설치하지 못했습니다. 다시 [설치 / 업데이트]를 누르세요'
+                    view['hint'] = (f'{ctx["install_error"][:120]}\n'
+                                    '비밀번호가 틀렸다면 다시 누를 때 비밀번호를 다시 묻습니다. 계속 안 되면 담당자를 부르세요.')
+                else:
+                    view['say'] = '새 Pi입니다. [설치 / 업데이트]를 누르세요' if not ctx.get('connected') else 'Pi 검사 프로그램이 예전 버전입니다. [설치 / 업데이트]를 누르세요'
+                    view['hint'] = ('Pi에 검사 프로그램을 설치합니다 (약 1분).\n'
+                                    '누르면 Pi 비밀번호 창이 뜹니다. 한 번 "기억"해 두면 다음 장비부터는 비밀번호 없이 설치합니다.')
                 view.update(action='설치 / 업데이트', action_on=not ctx.get('busy'))
             return
         self.local.pop('need_install', None)
         self.local.pop('restore_first', None)
         if ctx.get('searching'):
-            view['say'] = '장비를 찾는 중… (공유기 · PC 직결)'
-            view['hint'] = 'Pi가 1대만 보이면 바로 연결합니다. 여러 대면 고르는 창이 뜹니다 — 지금 검사할 장비를 고르세요.'
+            view['say'] = '장비를 찾는 중…'
+            view['hint'] = '공유기 연결과 PC 직결을 모두 찾습니다. Pi가 1대면 바로 연결하고, 여러 대면 목록에서 지금 검사할 장비를 고르세요.'
             return
-        view['say'] = '새 보드 + Pi 연결 · 전원 ON → 1분 뒤 아래 [장비 찾기 · 연결]'
-        view['hint'] = ('① 이전 장비 전원 OFF · 분리   ② 새 보드 + Pi 연결 · 전원 ON   ③ 약 1분 기다린 뒤 아래 파란 버튼\n'
-                        'IP는 자동으로 찾습니다. 못 찾으면 담당자에게 문의 (개발자 모드에서 IP 직접 입력).')
+        if self.clone_only():
+            view['say'] = '복제할 SD카드가 든 Pi를 켜고 1분 뒤 [장비 찾기 · 연결]'
+            view['hint'] = 'Pi는 DSMC 보드에 연결된 상태여야 합니다. IP는 자동으로 찾습니다. 찾지 못하면 담당자를 부르세요.'
+        elif self.feed_only():
+            view['say'] = '검사용 Pi(시험 지그)를 켜고 [장비 찾기 · 연결]'
+            view['hint'] = (f'Pi의 CAN으로 급이기 보드를 검사합니다 ({PRODUCTS[self.product]["name"]} · {self.bus_text()}).\n'
+                            'Pi는 한 번만 연결하면 됩니다. 급이기 보드만 바꿔 끼우며 검사합니다.')
+        else:
+            view['say'] = '새 보드 + Pi를 연결하고 전원을 켜세요. 1분 뒤 [장비 찾기 · 연결]'
+            view['hint'] = ('① 이전 장비: 전원 OFF 후 분리   ② 새 장비: 연결 후 전원 ON   ③ 1분 뒤 파란 버튼\n'
+                            'IP는 자동으로 찾습니다. 찾지 못하면 담당자를 부르세요.')
         view.update(action='장비 찾기 · 연결', action_on=not ctx.get('busy'))
 
     # 2 ---------------------------------------------------------------
@@ -276,26 +380,30 @@ class Runner:
         if not ctx.get('connected'):
             self.goto(0)
             return
-        if ctx.get('session') and ctx.get('live'):
+        if ctx.get('session') and (ctx.get('live') or self.feed_only() or self.clone_only()):
             self.status['enter'] = 'pass'
             self.goto(self.idx + 1)
             return
-        view['hint'] = '운영 프로그램을 잠시 멈추고 검사 상태로 바꿉니다. 원래대로 되돌리기는 마지막 [다음 장비 검사 ▶]가 자동으로 합니다.'
+        view['hint'] = ('Pi의 운영 프로그램을 잠시 멈추고 CAN 검사를 시작합니다. 검사를 모두 마치면 [검사 끝내기 · 운영 복구]가 되돌립니다.'
+                        if self.feed_only() else
+                        'Pi의 운영 프로그램을 잠시 멈춥니다. 복제를 모두 마치면 [끝내기 · 운영 복구]가 되돌립니다.' if self.clone_only() else
+                        'Pi의 운영 프로그램을 잠시 멈추고 검사를 시작합니다. 검사가 끝나면 마지막 [다음 장비 검사 ▶]가 자동으로 되돌립니다.')
         if not ctx.get('session'):
-            view['say'] = '[검사 시작]을 누르세요'
-            view.update(action='검사 시작', action_on=not ctx.get('busy'))
+            word = '복제 준비' if self.clone_only() else '검사 시작'
+            view['say'] = f'[{word}]{"를" if self.clone_only() else "을"} 누르세요'
+            view.update(action=word, action_on=not ctx.get('busy'))
             self.local.pop('t_wait', None)
         else:
             self.local.setdefault('t_wait', now)
-            view['say'] = 'STM32 응답을 기다리는 중…'
+            view['say'] = '보드(STM32) 응답을 기다리는 중…'
             if now - self.local['t_wait'] > 10:
-                view['say'] = 'STM32 응답 없음 — 보드 전원·UART 배선·보드 선택(1.3/1.8)을 확인하세요'
-                view['hint'] = '확인할 수 없으면 [운영 복구]로 운영 프로그램을 되돌리세요.'
+                view['say'] = '보드(STM32)가 응답하지 않습니다. 보드 전원과 UART 케이블을 확인하세요'
+                view['hint'] = '해결되지 않으면 [운영 복구]를 누르고 담당자를 부르세요. (개발자 모드에서 보드 1.3 / 1.8 선택도 확인)'
                 view.update(action='운영 복구', action_on=not ctx.get('busy'))
 
     # 3 ---------------------------------------------------------------
     def _tick_auto(self, ctx, now, view, dec, st):
-        view['say'] = '자동으로 점검합니다. 잠시 기다리세요'
+        view['say'] = '자동 점검 중입니다. 잠시 기다리세요'
         view['fail_on'] = True
         L = self.local
         if self.on('loop') and not L.get('loop_req') and ctx.get('live'):
@@ -336,7 +444,7 @@ class Runner:
         mine = [k for k in STEP_ITEMS['auto'] if k in self.items]
         if all(self.items[k][1] != 'WAIT' for k in mine):     # SKIP / INFO never fail the step
             self.status['auto'] = 'fail' if any(self.items[k][1] == 'FAIL' for k in mine) else 'pass'
-            view['say'] = '자동 점검 정상 — 아래 [다음 단계 ▶]' if self.status['auto'] == 'pass' else '빨간 ✗ 항목이 불량입니다 — [이 단계 다시] 또는 [다음 단계 ▶]'
+            view['say'] = '자동 점검 정상. [다음 단계 ▶]를 누르세요' if self.status['auto'] == 'pass' else '빨간 ✗ 항목이 불량입니다. [이 단계 다시] 또는 [다음 단계 ▶]'
             view['fail_on'] = False
         view['detail'] = '\n'.join(f'{"✓" if self.items[k][1] == "PASS" else "✗" if self.items[k][1] == "FAIL" else "ⓘ" if self.items[k][1] == "INFO" else "…"}  {LABEL[k]}   {self.items[k][0]}'
                                    for k in mine)
@@ -362,7 +470,7 @@ class Runner:
                 L.pop('seen_clear', None)
                 continue
             if not dec:
-                view['say'] = 'STM32 응답을 기다리는 중…'
+                view['say'] = '보드(STM32) 응답을 기다리는 중…'
                 break
             if not on.get(n):
                 L['seen_clear'] = True
@@ -373,12 +481,12 @@ class Runner:
                 self.items[key] = (f'{int(T)}초 동안 감지 안 됨', 'FAIL')
                 continue
             if on.get(n) and not L.get('seen_clear'):
-                view['say'] = f'{name}({ko})이 이미 감지 중입니다 — 자석을 치웠다가 다시 대세요'
+                view['say'] = f'{name}({ko}) 센서가 이미 감지 중입니다. 자석을 뗐다가 다시 대세요'
                 self.items[key] = ('감지된 채로 시작', 'WAIT')
             else:
                 view['say'] = f'{name}({ko}) 센서에 자석을 대세요'
                 self.items[key] = ('대기 중', 'WAIT')
-            view['hint'] = f'자석을 대면 자동으로 PASS가 되고 다음 센서로 넘어갑니다. {int(T)}초 안에 감지되지 않으면 FAIL — 센서 배선·커넥터·자석 위치를 확인하세요.  (남은 시간 {max(0, int(T - (now - L["t"])))}초)'
+            view['hint'] = f'자석을 대면 자동으로 PASS 처리하고 다음 센서로 넘어갑니다. {int(T)}초 안에 감지되지 않으면 FAIL입니다 (센서 배선 · 커넥터 · 자석 위치 확인).  (남은 시간 {max(0, int(T - (now - L["t"])))}초)'
             break
         for i, (n, name, ko) in enumerate(SENS):
             v, s = self.items.get(name.lower(), ('', ''))
@@ -387,14 +495,14 @@ class Runner:
             view['tiles'].append((name, ko, sub, kind))
         if L['i'] >= len(SENS):
             self.status['sensors'] = 'fail' if any(self.items[n.lower()][1] == 'FAIL' for _, n, _ in SENS) else 'pass'
-            view['say'] = '위치 센서 정상 — 아래 [다음 단계 ▶]' if self.status['sensors'] == 'pass' else '빨간 센서가 불량입니다 — [이 단계 다시] 또는 [다음 단계 ▶]'
+            view['say'] = '위치 센서 정상. [다음 단계 ▶]를 누르세요' if self.status['sensors'] == 'pass' else '빨간 센서가 불량입니다. [이 단계 다시] 또는 [다음 단계 ▶]'
             view['hint'] = ''
             view['fail_on'] = False
 
     # 5 ---------------------------------------------------------------
     def _tick_motor(self, ctx, now, view, dec, st):
         if self.status['motor'] not in ('pass', 'fail', 'skip'):
-            view['warn'] = '⚠ 모터가 돕니다 — 손 · 공구를 치우세요.   멈추려면 Esc 키'
+            view['warn'] = '⚠ 모터가 돕니다. 손과 공구를 치우세요.     멈추려면 Esc 키'
         L = self.local
         L.setdefault('phase', 'ready')
         m = st.get('motor') or {}
@@ -431,7 +539,7 @@ class Runner:
             L['can_start'] = not problems
             view['say'] = '모터 주변을 비우고 [모터 시험 시작]을 누르세요' if not problems else '시작 전 확인: ' + ', '.join(problems)
             plan = ' → '.join(f'{"CW(정방향)" if d == "cw" else "CCW(역방향)"} {RUN:g}초 → 정지' for d in dirs)
-            view['hint'] = f'{plan} 순서로 자동 진행합니다. 회전 펄스 · 전류 · 정지를 확인합니다.'
+            view['hint'] = f'{plan} 순서로 자동 진행하며 회전 · 전류 · 정지를 확인합니다.'
             view.update(action='모터 시험 시작', action_on=L['can_start'])
         for d in ('cw', 'ccw'):
             if ph == f'go_{d}' and (d == 'cw' or (now - L.get('pause', 0) >= 1.0 and not running)):   # pause, and only once stopped
@@ -487,7 +595,7 @@ class Runner:
         if ph.startswith(('run_', 'stop_')):
             dname = 'CW (정방향)' if ph.endswith('_cw') else 'CCW (역방향)'
             view['say'] = f'{dname} 시험 중… ' + ('정지 중' if ph.startswith('stop_') else '구동')
-            view['hint'] = '멈춰야 하면 Esc 키를 누르세요.'
+            view['hint'] = '멈추려면 Esc 키를 누르세요.'
         tiles = []
         for d, name in [x for x in (('cw', 'CW'), ('ccw', 'CCW')) if x[0] in dirs]:
             v, s = self.items.get(d, ('', ''))
@@ -497,7 +605,7 @@ class Runner:
         view['detail'] = f'전류 {cur if cur is not None else "—"} mA   ·   엔코더 {enc}'
         if ph == 'done':
             self.status['motor'] = 'fail' if any(self.items.get(d, ('', 'FAIL'))[1] == 'FAIL' for d in dirs) else 'pass'
-            view['say'] = '모터 정상 — 아래 [다음 단계 ▶]' if self.status['motor'] == 'pass' else '모터 불량 — 오른쪽 빨간 항목 확인 후 [이 단계 다시] 또는 [다음 단계 ▶]'
+            view['say'] = '모터 정상. [다음 단계 ▶]를 누르세요' if self.status['motor'] == 'pass' else '모터 불량입니다. 오른쪽 빨간 항목을 확인하고 [이 단계 다시] 또는 [다음 단계 ▶]'
             view['hint'] = ''
             view['fail_on'] = False
 
@@ -559,18 +667,30 @@ class Runner:
                 self.items['feeder'] = ('검색 중…', 'WAIT')
                 if self.on('fasting'):
                     self.items['fasting'] = ('—', 'WAIT')
-            view['say'] = 'CAN ID 1~255에서 급이기를 찾는 중…'
-            view['hint'] = '모든 ID에 F/W 버전을 물어봅니다. 대답한 급이기만 화면에 표시하고 다음 확인을 합니다. (약 2초)'
+            n = L['tries']
+            view['say'] = ('급이기를 찾는 중…  (CAN ID 1~255)' if not n else
+                           f'응답 없음 — 다시 찾는 중… ({n}/{self.AUTO_RETRIES})' if not L.get('manual') else '응답 없음 — 마지막으로 다시 찾는 중…')
+            view['hint'] = (f'CAN ID 1~255 전체에 펌웨어 버전을 물어보고(브로드캐스트), 응답한 급이기만 표시합니다. ({self.bus_text()} · 약 2초)'
+                            if self.feed_only() else 'CAN ID 1~255 전체에 펌웨어 버전을 물어보고, 응답한 급이기만 표시합니다. (약 2초)')
             if job_done('scan'):
                 L['found'] = answered()
                 L['fw'] = {i: d['fw'] for i, d in summary_rows(can.get('rows')).items() if i in L['found'] and d['fw'] not in ('', '—')}
                 self.feeder_ids = list(L['found'])
-                if not L['found']:
+                if not L['found'] and self.feed_only() and not L.get('manual'):
+                    if L['tries'] < self.AUTO_RETRIES:      # nothing answered: search again (3x), then wait for [재시도]
+                        L['tries'] += 1
+                        L.pop('scan_t', None)
+                    else:
+                        L['phase'] = 'wait_rescan'
+                elif not L['found']:
                     self.items['feeder'] = ('통신 실패', 'FAIL')
                     self.info['feeders'] = '응답한 급이기 없음 (1~255)'
                     if self.on('fasting'):
                         self.items['fasting'] = ('안 보냄 (찾은 급이기 없음)', 'FAIL')
                     L['phase'] = 'done'
+                elif self.feed_only():                    # broadcast answer = communication OK
+                    L['ok_ids'] = set(L['found'])
+                    L['phase'] = 'judge'
                 elif self.on('feeder'):
                     self.items['feeder'] = ('통신 확인 중…', 'WAIT')
                     L['phase'] = 'read'
@@ -588,7 +708,7 @@ class Runner:
             n = L['tries']
             view['say'] = (f'통신 실패 {core.ids_text(L["target"])} 마지막 재시도 중…' if L.get('manual')
                            else f'통신 실패 {core.ids_text(L["target"])} 재시도 중… ({n}/{self.AUTO_RETRIES})' if n
-                           else f'찾은 급이기 {len(L["found"])}대와 통신(상태 읽기) 확인 중…')
+                           else f'찾은 급이기 {len(L["found"])}대와 통신을 확인하는 중…')
             view['hint'] = '찾은 ID: ' + core.ids_text(L['found'])
             if job_done('read'):
                 got = set(answered())
@@ -606,17 +726,25 @@ class Runner:
                     L.pop('read_t', None)
                 else:
                     L['phase'] = 'wait_retry'
+        if L['phase'] == 'wait_rescan':
+            self.items['feeder'] = ('응답 없음 — 재시도 필요', 'WAIT')
+            view['say'] = '응답한 급이기가 없습니다. 배선을 확인하고 [재시도]'
+            view['hint'] = (f'자동으로 {self.AUTO_RETRIES}번 다시 찾았지만 응답이 없습니다 ({self.bus_text()}).\n'
+                            '급이기 전원 · CAN 선 · 커넥터와 검사 탭(임신사 / 분만사)이 맞는지 확인한 뒤 [재시도]를 누르세요. 또 없으면 FAIL로 기록합니다.')
+            view.update(action='재시도', action_on=True)
         if L['phase'] == 'wait_retry':
             bad = bad_ids()
             self.items['feeder'] = ('응답 없음 — 재시도 필요', 'WAIT')
-            view['say'] = f'급이기 {core.ids_text(bad)}번 응답 없음 — 배선 확인 후 [재시도]'
-            view['hint'] = f'자동으로 {self.AUTO_RETRIES}번 다시 해 봤지만 응답이 없습니다. 급이기 전원 · CAN 선 · 커넥터를 확인하고 [재시도].\n또 실패하면 FAIL로 기록하고 절식 확인으로 넘어갑니다.'
+            view['say'] = f'급이기 {core.ids_text(bad)}번 응답 없음. 배선을 확인하고 [재시도]'
+            view['hint'] = f'자동으로 {self.AUTO_RETRIES}번 다시 시도했지만 응답이 없습니다. 급이기 전원 · CAN 선 · 커넥터를 확인한 뒤 [재시도]를 누르세요.\n또 실패하면 FAIL로 기록하고 절식 확인으로 넘어갑니다.'
             view.update(action='재시도', action_on=True)
         if L['phase'] == 'judge':
             bad = bad_ids()
             text = f'{len(L["found"])}대 찾음 — {self._fw_groups(L["found"], L.get("fw", {}))}'
             if bad:
                 text += f' · 통신 실패 {core.ids_text(bad)} (재시도 후에도 실패 → 급이기 불량 또는 DSMC 불량 가능)'
+            if self.feed_only():
+                text = f'{self.bus_text()} · ' + text
             self.info['feeders'] = text                     # full list (CAN ID · FW · failures) goes to the CSV
             if self.on('feeder'):
                 self.items['feeder'] = ('통신 실패' if bad else '통신 성공', 'FAIL' if bad else 'PASS')
@@ -634,8 +762,8 @@ class Runner:
             view['fasting'] = True
             view['say'] = '[절식 ON] 또는 [절식 OFF] 중 하나만 누르세요'
             bad = bad_ids()
-            view['hint'] = (f'절식 = 급이기 급식 정지 명령. 통신된 급이기 {len(ok)}대에 보내고, 응답(ACK)이 오면 정상입니다.'
-                            + (f'\n통신 실패 {core.ids_text(bad)}번은 이미 FAIL로 기록됐습니다 — 그대로 진행하세요.' if bad else ''))
+            view['hint'] = (f'절식 = 급이기의 급식을 멈추는 명령입니다. 통신된 급이기 {len(ok)}대에 보내고, 응답이 오면 정상입니다.'
+                            + (f'\n통신 실패 {core.ids_text(bad)}번은 이미 FAIL로 기록했습니다. 그대로 진행하세요.' if bad else ''))
         if L['phase'] == 'fast_run':
             # The real feeder toggles on every 0x02 command (value 0 is ignored), so ON / OFF = toggle only the
             # feeders whose last read state differs from the target. ACK back = OK.
@@ -652,7 +780,7 @@ class Runner:
                     L['fast_t'] = now
             view['fasting'] = False
             view['say'] = f'{word} 보내는 중… ({len(L["send"])}대)'
-            view['hint'] = '급이기 응답(ACK)을 기다립니다. 몇 초 걸립니다.'
+            view['hint'] = '급이기 응답을 기다리는 중입니다. 몇 초 걸립니다.'
             if not L['send'] or job_done('fast'):
                 acks = core.acked_ids(can.get('rows')) if L['send'] else set()
                 fail = [i for i in L['send'] if i not in acks]
@@ -679,7 +807,8 @@ class Runner:
             sts = [self.items[k][1] for k in ('feeder', 'fasting') if k in self.items]
             failed = 'FAIL' in sts
             self.status['feeder'] = 'fail' if failed else 'pass'
-            view['say'] = '급이기 통신 · 절식 정상 — 아래 [다음 단계 ▶]' if not failed else '급이기 불량 — 오른쪽 빨간 항목 확인 후 [다음 단계 ▶]'
+            what = '급이기 통신 · 절식' if self.on('fasting') else '급이기 통신'
+            view['say'] = f'{what} 정상. [다음 단계 ▶]를 누르세요' if not failed else '급이기 불량입니다. 오른쪽 빨간 항목을 확인하고 [다음 단계 ▶]'
             view['hint'] = ' / '.join(f'{LABEL[k]}: {self.items[k][0]}' for k in ('feeder', 'fasting') if k in self.items)
         found = L.get('found') or []
         if found:
@@ -692,8 +821,47 @@ class Runner:
             view['feeders'] = [dict(id=i, fw=fwm.get(i, '?'), st='ok' if i in L['ok_ids'] else ('bad' if judged else 'wait'),
                                     note=fast.get(i, '')) for i in found]
 
+    # SD 복제 ----------------------------------------------------------
+    def _tick_clone(self, ctx, now, view, dec, st):
+        L = self.local
+        L.setdefault('phase', 'ready')
+        c = ctx.get('clone') or {}
+        if c.get('running'):                # also a copy that was already running when we connected
+            L['phase'] = 'run'
+        elif L['phase'] == 'run' and c.get('done'):
+            self.info['clone_warn'] = c.get('warn') or ''
+            self.status['clone'] = 'pass'
+            self.goto(self.idx + 1)
+            return
+        elif L['phase'] == 'run':
+            L.update(phase='ready', msg=f'복제 {c.get("phase") or "중단됨"}: {c.get("error") or "Pi가 다시 켜졌을 수 있습니다. 다시 복제하세요"}')
+        if L['phase'] != 'run' and not (ctx.get('connected') and ctx.get('session')):
+            self.goto(0)
+            return
+        if L['phase'] == 'run':
+            gb = lambda b: f'{(b or 0) / 1e9:.1f}'
+            view['say'] = f'복제 중… {c.get("pct") or 0:.0f}%'
+            view['warn'] = '⚠ 끝날 때까지 새 카드와 전원을 빼지 마세요'
+            view['detail'] = c.get('phase', '') + (f'   {gb(c.get("copied"))} / {gb(c.get("used"))} GB' if c.get('copied') else '')
+            view['hint'] = 'Pi와 통신이 안 됩니다. Pi 전원과 LAN 선을 확인하세요. 계속 안 되면 이 프로그램을 껐다 켜세요.' if ctx.get('clone_lost') else '끝나면 자동으로 다음 화면으로 넘어갑니다.'
+            view['alt'] = '복제 중지'
+        elif L['phase'] == 'scan':
+            view['say'] = '새 카드를 확인하는 중…'
+        else:
+            view['say'] = '새 SD카드를 USB 리더에 넣어 Pi에 꽂고 [복제 시작]'
+            view['hint'] = L.get('msg') or '새 카드 1장만 꽂으세요. 새 카드에 있던 내용은 모두 지워집니다.'
+            view.update(action='복제 시작', action_on=not ctx.get('busy'), alt='끝내기 · 운영 복구')
+
     # 7 ---------------------------------------------------------------
     def _tick_result(self, ctx, now, view, dec, st):
+        if self.clone_only():
+            self.status['result'] = 'pass'
+            warn = self.info.get('clone_warn')
+            view['say'] = '✓ 복제가 끝났습니다. 지금 새 카드를 빼세요'
+            view['warn'] = '⚠ 새 카드를 꽂은 채 Pi를 다시 켜면 부팅이 꼬일 수 있습니다'
+            view['hint'] = '한 장 더 만들려면 [다음 카드 복제 ▶], 모두 끝났으면 [끝내기 · 운영 복구]를 누르세요.' + (f'\n참고: {warn}' if warn else '')
+            view.update(action='다음 카드 복제 ▶', action_on=not ctx.get('busy'), alt='끝내기 · 운영 복구')
+            return
         if self.status['result'] == 'pending' or self.status['result'] == 'running':
             self.status['result'] = 'running'
             if ctx.get('autosave') and not self.saved_path and not self.local.get('saved'):
@@ -703,18 +871,23 @@ class Runner:
         p, f = self.counts()
         view['say'] = ('✓ 합격 (PASS)' if ov == 'PASS' else '✗ 불합격 (FAIL)') + f'  —  PASS {p} · FAIL {f}'
         bad = [f'{LABEL[k]} ({v})' if v not in ('', '—') else LABEL[k] for k, _ in ITEM_ORDER if k in self.items for v, stt in [self.items[k]] if stt == 'FAIL']
-        view['hint'] = ('불합격 항목: ' + ', '.join(bad) + '\n' if bad else '') + ('✓ 결과 CSV 저장됨\n' if self.saved_path else '') + \
-            '이 장비 끝. 아래 [다음 장비 검사 ▶]를 누르면 저장 · 정리 · 연결 끊기 후 1단계로 돌아갑니다.'
+        if self.feed_only():
+            view['hint'] = ('불합격 항목: ' + ', '.join(bad) + '\n' if bad else '') + ('✓ 결과를 CSV로 저장했습니다.\n' if self.saved_path else '') + \
+                '다음 급이기 보드로 바꿔 끼우고 [다음 급이기 검사 ▶]를 누르세요. 모두 끝나면 아래 [검사 끝내기 · 운영 복구].'
+            view.update(action='다음 급이기 검사 ▶', action_on=not ctx.get('busy') and ctx.get('session'), alt='검사 끝내기 · 운영 복구')
+            return
+        view['hint'] = ('불합격 항목: ' + ', '.join(bad) + '\n' if bad else '') + ('✓ 결과를 CSV로 저장했습니다.\n' if self.saved_path else '') + \
+            '이 장비 검사가 끝났습니다. [다음 장비 검사 ▶]를 누르면 저장 · 운영 복구 · 연결 끊기를 하고 1단계로 돌아갑니다.'
         view.update(action='다음 장비 검사 ▶', action_on=not ctx.get('busy'))
         if not ctx.get('session'):
             self.status['result'] = 'pass' if ov == 'PASS' else 'fail'
 
 
-def save_csv(record, folder=None):
+def save_csv(record, folder=None, prefix='DSMC'):
     """Append one inspection to <Documents>/DSMC_검사결과/DSMC_검사결과_YYYYMMDD.csv (Excel-friendly UTF-8 BOM)."""
     folder = pathlib.Path(folder) if folder else pathlib.Path.home() / 'Documents' / 'DSMC_검사결과'
     folder.mkdir(parents=True, exist_ok=True)
-    base = f'DSMC_검사결과_{datetime.date.today():%Y%m%d}'
+    base = f'{prefix}_검사결과_{datetime.date.today():%Y%m%d}'
     for n in range(1, 100):          # an existing file with other columns, or re-saved by Excel (no UTF-8 BOM) -> next file
         path = folder / (base + ('' if n == 1 else f'_{n}') + '.csv')
         if not path.exists():
