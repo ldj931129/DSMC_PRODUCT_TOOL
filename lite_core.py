@@ -640,7 +640,8 @@ CAN_PRESETS = {
 
 
 # ---------------- Pi discovery (LAN, mDNS, ARP, IPv6 link-local for a 1:1 cable) ----------------
-PI_OUIS = ('b8:27:eb', 'dc:a6:32', 'e4:5f:01', 'd8:3a:dd', '28:cd:c1', '2c:cf:67', '3a:35:41')   # Raspberry Pi Ltd / Foundation
+PI_OUIS = ('b8:27:eb', 'dc:a6:32', 'e4:5f:01', 'd8:3a:dd', '28:cd:c1', '2c:cf:67', '3a:35:41',
+           '88:a2:9e', '98:fe:54', 'f0:40:af:9', '8c:1f:64:34:a')   # Raspberry Pi Ltd / Foundation; the last two are shorter blocks of a shared prefix
 KNOWN_NAMES = ('dsmcMP2.local', 'dsmc.local', 'dssnrMP2.local', 'dssnr.local', 'raspberrypi.local')
 MAC_RE = r'([0-9a-fA-F]{2}(?:[-:][0-9a-fA-F]{2}){5})'
 
@@ -650,7 +651,7 @@ def norm_mac(m):
 
 
 def is_pi_mac(m):
-    return bool(m) and norm_mac(m)[:8] in PI_OUIS
+    return bool(m) and norm_mac(m).startswith(PI_OUIS)
 
 
 def _cmd(args, timeout=6):

@@ -31,6 +31,9 @@ ARP_KO = """
 arp = core.parse_arp(ARP_KO)
 check('ARP (Korean) parsed, broadcast/multicast dropped', ('192.168.0.82', 'dc:a6:32:ab:cd:ef') in arp and ('169.254.33.7', 'e4:5f:01:00:11:22') in arp and not any(ip.endswith('.255') or ip.startswith('224.') for ip, _ in arp))
 check('Raspberry Pi MAC recognised', core.is_pi_mac('dc-a6-32-ab-cd-ef') and core.is_pi_mac('E4:5F:01:00:11:22') and not core.is_pi_mac('88-36-6c-11-22-33'))
+check('newer Raspberry Pi MAC blocks recognised, neighbours of shared blocks are not',
+      all(core.is_pi_mac(x) for x in ('88-A2-9E-01-02-03', '98-FE-54-01-02-03', 'F0-40-AF-91-02-03', '8C-1F-64-34-A1-02'))
+      and not any(core.is_pi_mac(x) for x in ('F0-40-AF-81-02-03', '8C-1F-64-34-B1-02', '', None)))
 
 IF_EN = """
 Idx     Met         MTU          State                Name
@@ -73,6 +76,13 @@ try:
 finally:
     core.os.name = saved
 check('same Pi over IPv4 and IPv6 shown once: ' + ', '.join(d['host'] for d in res2), [d['host'] for d in res2].count('192.168.0.82') == 1 and not any(':' in d['host'] for d in res2) and 'IPv6도 가능' in core.describe_candidate([d for d in res2 if d['host'] == '192.168.0.82'][0]))
+new_pi = NB_KO.replace('dc-a6-32', '88-a2-9e')
+core.os.name = 'nt'
+try:
+    res3 = core.discover(cmd=lambda args, timeout=6: new_pi if 'neighbors' in args else (IF_KO if 'interfaces' in args else ''), local=[], deep=False)
+finally:
+    core.os.name = saved
+check('direct cable: newer Pi found over IPv6 link-local', [d['host'] for d in res3] == ['fe80::1a2b:3c4d:5e6f:7788%12'] and res3[0]['pi'])
 check('candidate description readable', 'Raspberry Pi' in core.describe_candidate(res[0]) and 'ARP' in core.describe_candidate(res[0]))
 
 check('bench host: IPv4 SSH host used as is', core.pick_bench_host('192.168.0.82', [], local=[]) == '192.168.0.82')
