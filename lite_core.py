@@ -8,7 +8,7 @@
 import base64, concurrent.futures, hashlib, io, ipaddress, json, os, pathlib, re, shlex, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 
 APP_NAME = 'DSMC PRODUCT TOOL'
-APP_VERSION = '1.9.13'
+APP_VERSION = '1.9.14'
 REVISION = 389                       # Pi server revision this PC tool expects
 BOARDS = ('1.3', '1.8')
 CAN_PROTOCOL = 'deepfeed-app-version-v1'
@@ -21,6 +21,29 @@ PI_FILES = ('dsmc_web.py', 'dsmc_can.py', 'dsmc_test.py', 'motor_control.py', 't
 
 class UserCancelled(RuntimeError):
     pass
+
+
+class KeyRejected(RuntimeError):
+    """The Pi answered but refused this PC's service key."""
+
+
+# Read-only: why did sshd refuse the key right after the install? (runs as root on the Pi)
+KEY_DIAG = """ls -ld /home/pi /home/pi/.ssh /home/pi/.ssh/authorized_keys
+/usr/sbin/sshd -T -C user=pi,host=localhost,addr=127.0.0.1 | grep -Ei '^(pubkeyauthentication|authorizedkeysfile) '
+journalctl -t sshd -t sshd-session --since -60s -n 8 --no-pager -o cat"""
+
+
+def key_reject_reason(diag):
+    """KEY_DIAG output -> one Korean line for the operator."""
+    m = re.search(r'Authentication refused: (.+)', diag)
+    if m:
+        return 'Pi의 폴더 권한 때문에 거절됨 (' + m[1].strip() + ')'
+    if re.search(r'^pubkeyauthentication no', diag, re.M | re.I):
+        return 'Pi의 SSH 설정이 키 접속을 막음 (PubkeyAuthentication no)'
+    m = re.search(r'^authorizedkeysfile (.+)', diag, re.M | re.I)
+    if m and '.ssh/authorized_keys' not in m[1]:
+        return 'Pi의 SSH가 다른 키 파일을 봄 (AuthorizedKeysFile ' + m[1].strip() + ')'
+    return '원인을 찾지 못함. 아래 기록을 개발자에게 보내 주세요'
 
 
 def app_dir():
@@ -107,13 +130,14 @@ def key_paths():
 
 def ensure_key():
     key, pub = key_paths()
-    if key.is_file() and pub.is_file():
-        return key, pub
     from cryptography.hazmat.primitives import serialization as S
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     if key.is_file():   # never overwrite a private key that may already be authorised on boards
         k = S.load_ssh_private_key(key.read_bytes(), password=None)
-        pub.write_bytes(k.public_key().public_bytes(S.Encoding.OpenSSH, S.PublicFormat.OpenSSH) + b' M3SEN-DSMC-service\n')
+        blob = k.public_key().public_bytes(S.Encoding.OpenSSH, S.PublicFormat.OpenSSH)
+        # a .pub that belongs to another key would install fine and then be refused forever
+        if not pub.is_file() or pub.read_bytes().split()[:2] != blob.split():
+            pub.write_bytes(blob + b' M3SEN-DSMC-service\n')
         return key, pub
     k = Ed25519PrivateKey.generate()
     priv = k.private_bytes(S.Encoding.PEM, S.PrivateFormat.OpenSSH, S.NoEncryption())
@@ -196,7 +220,7 @@ class Ssh:
             except paramiko.AuthenticationException:
                 c.close()
                 if password is None:
-                    raise RuntimeError('서비스 키 인증 실패: 이 보드에 아직 설치되지 않았습니다. [설치/업데이트]를 실행하세요.') from None
+                    raise KeyRejected('서비스 키 인증 실패: 이 보드에 아직 설치되지 않았습니다. [설치/업데이트]를 실행하세요.') from None
                 raise RuntimeError('Pi 비밀번호 인증 실패') from None
             except UserCancelled:
                 c.close()
@@ -299,6 +323,21 @@ class Ssh:
             code, out, err = run('sudo -S -p "" bash ' + shlex.quote(stage + '/install_pi.sh'), password)
             if code:
                 raise RuntimeError('Pi 설치 실패: ' + (out + ' ' + err).replace(password, '***')[-500:])
+            progress(90, '설치 확인 (서비스 키 인증)')
+            self.close()
+            for attempt in range(3):          # a status pass from another window may still hold the Pi lock
+                try:
+                    s = self.service('status')
+                except KeyRejected:           # the password session is still open: ask the Pi why
+                    try:
+                        _, out, err = run('sudo -S -p "" sh -c ' + shlex.quote(KEY_DIAG), password, timeout=20)
+                        diag = (out + '\n' + err).replace(password, '***').strip()
+                    except Exception as e:
+                        diag = f'Pi 기록 조회 실패 ({type(e).__name__})'
+                    raise RuntimeError('파일 설치는 됐지만 서비스 키 인증 실패: ' + key_reject_reason(diag) + '\n\n' + diag[-900:]) from None
+                if s.get('ok') or ('Resource temporarily' not in str(s.get('error')) and '진행 중' not in str(s.get('error'))):
+                    break
+                time.sleep(3)
         finally:
             if stage:
                 try:
@@ -306,13 +345,6 @@ class Ssh:
                 except Exception:
                     pass
             c.close()
-        progress(90, '설치 확인 (서비스 키 인증)')
-        self.close()
-        for attempt in range(3):          # a status pass from another window may still hold the Pi lock
-            s = self.service('status')
-            if s.get('ok') or ('Resource temporarily' not in str(s.get('error')) and '진행 중' not in str(s.get('error'))):
-                break
-            time.sleep(3)
         if not s.get('ok'):
             raise RuntimeError('설치 후 상태 확인 실패: ' + str(s.get('error')))
         progress(100, '설치 완료')
@@ -608,7 +640,8 @@ CAN_PRESETS = {
 
 
 # ---------------- Pi discovery (LAN, mDNS, ARP, IPv6 link-local for a 1:1 cable) ----------------
-PI_OUIS = ('b8:27:eb', 'dc:a6:32', 'e4:5f:01', 'd8:3a:dd', '28:cd:c1', '2c:cf:67', '3a:35:41')   # Raspberry Pi Ltd / Foundation
+PI_OUIS = ('b8:27:eb', 'dc:a6:32', 'e4:5f:01', 'd8:3a:dd', '28:cd:c1', '2c:cf:67', '3a:35:41',
+           '88:a2:9e', '98:fe:54', 'f0:40:af:9', '8c:1f:64:34:a')   # Raspberry Pi Ltd / Foundation; the last two are shorter blocks of a shared prefix
 KNOWN_NAMES = ('dsmcMP2.local', 'dsmc.local', 'dssnrMP2.local', 'dssnr.local', 'raspberrypi.local')
 MAC_RE = r'([0-9a-fA-F]{2}(?:[-:][0-9a-fA-F]{2}){5})'
 
@@ -618,7 +651,7 @@ def norm_mac(m):
 
 
 def is_pi_mac(m):
-    return bool(m) and norm_mac(m)[:8] in PI_OUIS
+    return bool(m) and norm_mac(m).startswith(PI_OUIS)
 
 
 def _cmd(args, timeout=6):

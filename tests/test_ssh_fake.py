@@ -90,6 +90,8 @@ class SSHClient:
             if SERVER.get('drop') and SERVER['drop'] > 0:
                 SERVER['drop'] -= 1; raise EOFError('connection dropped')
             return Stdin(), Out(json.dumps(SERVER['status']).encode()), Out(b'')
+        if 'sshd -T' in cmd:
+            return Stdin(), Out(SERVER['diag']), Out(b'')
         if cmd.startswith('mktemp'):
             return Stdin(), Out(b'/home/pi/dsmc-lite-install.AbCd1234'), Out(b'')
         return Stdin(), Out(b''), Out(b'')
@@ -158,6 +160,21 @@ try:
 except RuntimeError as e:
     m3 = str(e)
 check('key not authorized -> install hint', '설치' in m3)
+
+# install finished but the Pi refuses the key: the message names the reason instead of "not installed yet"
+def install_error(diag):
+    SERVER['diag'] = diag
+    try:
+        core.Ssh('192.168.0.82', trust(True)).install('pw', lambda *a: None)
+    except RuntimeError as e:
+        return str(e)
+    return ''
+m5 = install_error(b'Authentication refused: bad ownership or modes for directory /home/pi\nsecret pw here')
+check('refused after install: folder permission named', '폴더 권한' in m5 and '/home/pi' in m5 and '아직 설치되지' not in m5)
+check('refused after install: still an install-needed error, password hidden', '서비스 키' in m5 and '비밀번호' not in m5 and 'pw' not in m5)
+check('refused after install: sshd setting named', 'PubkeyAuthentication no' in install_error(b'pubkeyauthentication no\nauthorizedkeysfile .ssh/authorized_keys'))
+check('refused after install: other key file named', '/etc/ssh/keys' in install_error(b'pubkeyauthentication yes\nauthorizedkeysfile /etc/ssh/keys/%u'))
+check('refused after install: unknown reason says so', '찾지 못함' in install_error(b'pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys'))
 SERVER['key_ok'] = True
 SERVER['drop'] = 1; n0 = SERVER['commands'].count('status')
 r = core.Ssh('192.168.0.82', trust(True)).service('status')
@@ -171,6 +188,9 @@ check('enter NOT re-sent after drop, asks to re-check status', SERVER['commands'
 priv = key.read_bytes(); pub.unlink()
 core.ensure_key()
 check('missing .pub regenerated without touching private key', key.read_bytes() == priv and pub.read_text().startswith('ssh-ed25519 '))
+good = pub.read_text(); pub.write_text('ssh-ed25519 AAAAother M3SEN-DSMC-service\n')
+core.ensure_key()
+check('.pub of another key replaced by the matching one', key.read_bytes() == priv and pub.read_text() == good)
 known = core.app_dir() / 'known_hosts'
 known.write_text(known.read_text() + '10.0.0.9 ssh-ed25519 OTHER\n')
 SERVER['hostkey'] = b'KEY-C'
