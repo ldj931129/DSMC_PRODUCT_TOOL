@@ -1,6 +1,6 @@
 """V3.8 Pi-side regression (no hardware): PM2 discovery, enter/restore with optional programs,
 foreign owner block, FW4 identity, C28 clear, remote overcurrent / F.G stop."""
-import itertools, json, pathlib, sys, tempfile, threading, time
+import itertools, json, os, pathlib, sys, tempfile, threading, time
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'pi'))
 import service_control as m
@@ -144,6 +144,18 @@ check('detect_board priority matches production hardware_config.js', True)
 _fc = (ROOT / 'pi' / 'dsmc-service-ssh').read_text(); _su = (ROOT / 'pi' / 'install_pi.sh').read_text()
 _acts = ['status', 'enter', 'enter-1.3', 'enter-1.8', 'restore', 'clone-scan', 'clone-status', 'clone-cancel'] + [f'clone-start-sd{x}' for x in 'abcd']
 check('SSH forced command, sudoers and helper allow exactly the same actions (no wildcard)', '|'.join(_acts) + ')' in _fc and all(f'dsmc-service-control {x},' in _su or f'dsmc-service-control {x}\'' in _su for x in _acts) and '*' not in _su.split('NOPASSWD:')[1].split("'")[0] and set(m.CLONE_ACTIONS) == set(_acts[5:]))
+
+if os.name == 'posix':      # run the key lines of install_pi.sh on a temp home folder
+    import shutil, subprocess
+    _h = pathlib.Path(_t.mkdtemp()); (_h / '.ssh').mkdir(); (_h / '.ssh' / 'authorized_keys').write_text('# old key without newline')
+    _h.chmod(0o777)
+    _keys = _su[_su.index('chmod go-w'):_su.index('systemctl daemon-reload')].replace('/home/pi', str(_h)).replace('sudo -u pi ', '')
+    for _ in range(2):
+        subprocess.run(['bash', '-euo', 'pipefail', '-c', 'type=ssh-ed25519; key=AAAA\n' + _keys], check=True)
+    _ls = (_h / '.ssh' / 'authorized_keys').read_text().splitlines()
+    check('install: home not writable by others (sshd would refuse the key)', _h.stat().st_mode & 0o022 == 0)
+    check('install: key on its own line, added once', len(_ls) == 2 and _ls[0] == '# old key without newline' and _ls[1].startswith('restrict,command='))
+    shutil.rmtree(_h)
 
 
 # ---------------- motor (BenchDemo) ----------------

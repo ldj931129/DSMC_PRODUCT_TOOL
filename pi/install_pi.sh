@@ -23,11 +23,14 @@ printf '%s\n' 'pi ALL=(root) NOPASSWD: /usr/local/sbin/dsmc-service-control stat
 chmod 440 /etc/sudoers.d/dsmc-bench.tmp
 visudo -cf /etc/sudoers.d/dsmc-bench.tmp >/dev/null
 mv /etc/sudoers.d/dsmc-bench.tmp /etc/sudoers.d/dsmc-bench
+# sshd (StrictModes) refuses every key while the home folder is writable by others or owned by a third user.
+case "$(stat -c %U /home/pi)" in pi|root) ;; *) chown pi /home/pi ;; esac
+chmod go-w /home/pi
 # Append dedicated restricted key as pi (do not modify existing keys).
 sudo -u pi mkdir -p /home/pi/.ssh
 sudo -u pi chmod 700 /home/pi/.ssh
 line="restrict,command=\"/usr/local/bin/dsmc-service-ssh\" $type $key M3SEN-DSMC-service"
-sudo -u pi sh -c 'umask 077; touch /home/pi/.ssh/authorized_keys; chmod 600 /home/pi/.ssh/authorized_keys; grep -qxF "$1" /home/pi/.ssh/authorized_keys || printf "%s\n" "$1" >> /home/pi/.ssh/authorized_keys' sh "$line"
+sudo -u pi sh -c 'umask 077; touch /home/pi/.ssh/authorized_keys; chmod 600 /home/pi/.ssh/authorized_keys; grep -qxF "$1" /home/pi/.ssh/authorized_keys || { [ -z "$(tail -c1 /home/pi/.ssh/authorized_keys)" ] || echo >> /home/pi/.ssh/authorized_keys; printf "%s\n" "$1" >> /home/pi/.ssh/authorized_keys; }' sh "$line"
 systemctl daemon-reload
 # Do not enable the bench server on boot or stop existing PM2 processes during installation.
 echo 'Installed. Existing PM2 services unchanged.'

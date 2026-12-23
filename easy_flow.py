@@ -348,7 +348,7 @@ class Runner:
                     view['hint'] = '끝나면 자동으로 다음 단계로 넘어갑니다. 전원과 LAN 선을 빼지 마세요.'
                 elif ctx.get('install_error'):
                     view['say'] = '설치하지 못했습니다. 다시 [설치 / 업데이트]를 누르세요'
-                    view['hint'] = (f'{ctx["install_error"][:120]}\n'
+                    view['hint'] = (f'{ctx["install_error"].split(chr(10) * 2)[0][:120]}\n'
                                     '비밀번호가 틀렸다면 다시 누를 때 비밀번호를 다시 묻습니다. 계속 안 되면 담당자를 부르세요.')
                 else:
                     view['say'] = '새 Pi입니다. [설치 / 업데이트]를 누르세요' if not ctx.get('connected') else 'Pi 검사 프로그램이 예전 버전입니다. [설치 / 업데이트]를 누르세요'
