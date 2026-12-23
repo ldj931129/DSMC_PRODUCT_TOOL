@@ -8,7 +8,7 @@
 import base64, concurrent.futures, hashlib, io, ipaddress, json, os, pathlib, re, shlex, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 
 APP_NAME = 'DSMC PRODUCT TOOL'
-APP_VERSION = '1.9.13'
+APP_VERSION = '1.9.14'
 REVISION = 389                       # Pi server revision this PC tool expects
 BOARDS = ('1.3', '1.8')
 CAN_PROTOCOL = 'deepfeed-app-version-v1'
