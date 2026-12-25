@@ -315,7 +315,7 @@ class Runner:
         if ctx.get('hostname'):
             self.info['host'] = ctx['hostname']
         view = dict(kicker=f'{self.idx + 1} / {len(self.steps)} 단계', title=self.steps[self.idx][1], say='', tiles=[], detail='', hint='', feeders=[], warn='', alt=None,
-                    action='', action_on=False, next_on=self.status[k] in ('pass', 'fail', 'skip'), fail_on=False, prev_on=self.idx > 0)
+                    action='', action_on=False, next_on=self.status[k] in ('pass', 'fail', 'skip'), fail_on=False, prev_on=self.idx > 1)          # 1단계는 연결돼 있으면 바로 지나가므로 [처음으로]로만 간다
         idx0 = self.idx
         if k in STEP_ITEMS and self.status[k] == 'running' and ctx.get('connected') and not ctx.get('session') and not ctx.get('busy'):
             self.abort('중단됨 (검사 상태가 풀림)')     # Pi가 다시 켜졌거나 개발자 모드에서 [운영 복구]를 함: [검사 시작]부터 다시

@@ -699,6 +699,31 @@ try:
     check('Pi reached but not its test server -> says so', app.bench is None and '검사 서버' in app._easy_ctx()['bench_error'])
     app._on_svc(app.ssh, 'status', dict(up, bench_host='fe80::7%12'), None)
     check('test server found over IPv6', app.bench is not None and app.bench.host == 'fe80::7%12' and not app.bench_err)
+    # 다음 장비는 반드시 Pi 연결부터
+    lost = RuntimeError('SSH 연결 실패 (127.0.0.1:22): TimeoutError')
+    def at(i, session=True, **kw):
+        link(**kw); app.svc['session'] = session; app.svc_error = ''; app.stack.setCurrentIndex(0); app.easy.set_product('dsmc'); app.easy.reset(); app.easy.goto(i); app.easy.t_step = 0; asked.clear()
+    first = lambda: app.ssh is None and app.easy.key() == 'connect' and app.e_action.text() == '장비 찾기 · 연결'
+    at(1, session=False); app._easy_refresh()
+    check('[처음으로] usable once connected, 이전 단계 no dead end', app.e_first.isEnabled() and not app.e_prev.isEnabled())
+    app.e_first.clicked.fns[0](); pump(.4)
+    check('[처음으로] before the inspection started -> Pi 연결', first() and not asked)
+    check('... and off while nothing is connected', not app.e_first.isEnabled())
+    at(1, session=False); app.svc_fails = 0; app.svc_error = '!'; app._on_svc(app.ssh, 'status', None, lost); one = app.next_flow; app._on_svc(app.ssh, 'status', None, lost); pump(.4)
+    check('Pi switched off at 검사 시작 -> Pi 연결 (not after one glitch)', first() and one is None)
+    at(6); app._on_svc(app.ssh, 'status', None, lost); pump(.3)
+    check('short network loss during an inspection -> waits', app.ssh is not None and app.easy.idx == 6)
+    app._on_svc(app.ssh, 'status', dict(ok=True, session=False, service_revision=core.REVISION), None); pump(.4)
+    check('board and Pi swapped without pressing the button -> Pi 연결, said so', first() and '다른 Pi' in asked[-1])
+    at(6); app._on_svc(app.ssh, 'status', None, RuntimeError('서비스 키 인증 실패: x')); pump(.4)
+    check('swapped for a new Pi that refuses the key -> Pi 연결, 운영 복구 warning', first() and '운영 복구를 하지 못했습니다' in asked[-1])
+    at(4); fb = app.bench; fb.busy = True; pump(.3); app.easy.local.update(phase='run_cw', cw_t0=time.monotonic(), cw_seen=time.monotonic(), cw_pmax=0, cw_peak=0, cw_enc0=0); app.easy.items['cw'] = ('', 'WAIT')
+    FakeBench.sent.clear(); app.ask = lambda *a, **k: (asked.append(tuple(FakeBench.sent)), False)[1]; app.e_first.setEnabled(True); app.e_first.clicked.fns[0](); pump(.5); del app.ask
+    check('[처음으로] while the motor turns: stopped first, also when answered No', 'stop' in FakeBench.sent and not app.easy.motor_active() and app.ssh is not None)
+    at(6); q0 = list(queue_stub.items); app.svc_error = str(lost); app.state_t = 0; app.bench = None
+    app.ask = lambda t, **k: (asked.append(t), True)[1]; app._easy_new_pi(); pump(.4); del app.ask
+    check('Pi already off at the result: may go on without 운영 복구', first() and '복구하지 않고' in asked[0] and queue_stub.items == q0)
+    link()
     app.next_flow = 'restore'; app._easy_refresh()
     check('restore running: 이전/다시/다시 검사 off', not app.e_prev.isEnabled() and not app.e_retry.isEnabled() and not app.e_restart.isEnabled()); app.next_flow = None
     app.svc_q = _q; app.svc = {}; app.ssh = None; app.bench = None; app.run_id = None

@@ -271,6 +271,7 @@ class App(QMainWindow):
         self.bench = None
         self.svc = {}
         self.svc_error = ''
+        self.svc_fails = 0             # 상태 확인이 잇달아 실패한 횟수
         self.bench_err = ''            # SSH는 되는데 검사 서버(HTTP)에 닿지 못한 이유
         self.install_err = ''          # last failed install (inspection mode shows it on step 1 and offers the button again)
         self.last_err = ''
@@ -886,6 +887,9 @@ class App(QMainWindow):
         nav = QHBoxLayout()                      # small, quiet: only for when something went wrong
         nav.setSpacing(8)
         nav.addWidget(label('문제가 있을 때', 'muted'))
+        self.e_first = button('처음으로')
+        self.e_first.setToolTip('운영 프로그램을 되돌리고 연결을 끊은 뒤\n1단계(Pi 연결)로 돌아갑니다')
+        self.e_first.clicked.connect(self._easy_new_pi)
         self.e_prev = button('◀ 이전 단계')
         self.e_prev.setToolTip('바로 앞 단계 화면으로 돌아갑니다')
         self.e_prev.clicked.connect(lambda: self.easy.prev())
@@ -899,7 +903,7 @@ class App(QMainWindow):
         self.e_next = button('다음 단계 ▶', 'blue')     # the big centre button does this now; kept hidden
         self.e_next.clicked.connect(lambda: self.easy.next())
         self.e_next.setVisible(False)
-        for b in (self.e_prev, self.e_retry):
+        for b in (self.e_first, self.e_prev, self.e_retry):
             b.setObjectName('quiet')
             nav.addWidget(b)
         nav.addStretch(1)
@@ -935,7 +939,7 @@ class App(QMainWindow):
         self.e_save.setToolTip('문서 폴더의 DSMC_검사결과에 저장합니다 (엑셀로 열림)\n마지막 단계에서 누를 수 있습니다')
         self.e_save.clicked.connect(lambda: self.easy.save())
         self.e_restart = button('이 장비 다시 검사')
-        self.e_restart.setToolTip('같은 장비를 1단계부터 다시 검사합니다\n화면의 결과는 지워집니다')
+        self.e_restart.setToolTip('연결은 그대로 두고 같은 장비를 다시 검사합니다\n화면의 결과는 지워집니다')
         self.e_restart.clicked.connect(self._easy_restart)
         for b in (self.e_save, self.e_restart):
             b.setObjectName('quiet')
@@ -1099,7 +1103,7 @@ class App(QMainWindow):
             self.motor_stop()
             self.easy.abort('중단됨 (다시 검사)')
         if self.easy.items:
-            msg = '이 장비를 1단계부터 다시 검사합니다.\n' + ('화면의 결과는 지워집니다.' if self.easy.saved_path else '저장하지 않은 지금 결과는 지워집니다.')
+            msg = '연결은 그대로 두고 이 장비를 다시 검사합니다.\n' + ('화면의 결과는 지워집니다.' if self.easy.saved_path else '저장하지 않은 지금 결과는 지워집니다.')
             if not self.ask(msg + '\n\n계속할까요?'):
                 return
         self.easy.reset()
@@ -1111,17 +1115,33 @@ class App(QMainWindow):
         if self.clone.get('running'):
             QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중입니다.\n복제가 끝난 뒤 다시 누르세요.')
             return
-        if self.easy.overall() == 'RUN' and self.easy.items and self.easy.idx < len(self.easy.steps) - 1:
-            if not self.ask('이 장비 검사가 아직 끝나지 않았습니다.\n\n지금까지 결과만 저장하고 다음 장비로 넘어갈까요?'):
-                return
-        if self.easy.motor_active():
+        if self.easy.motor_active():           # 묻는 창이 떠 있는 동안에도 모터가 돌면 안 된다
             self.motor_stop()
-            self.easy.abort('중단됨 (다음 장비)')
+            self.easy.abort('중단됨 (처음으로)')
+        cut = bool(self.svc.get('session') and self.svc_error.lstrip('!') and not self.live(need_stm=False))      # Pi가 꺼졌거나 이미 바꿔 끼움: 복구할 상대가 없다
+        if cut and not self.ask('이 Pi와 연결이 끊겨 운영 복구를 할 수 없습니다.\n아직 켜져 있으면 운영 프로그램이 멈춘 채로 남습니다.\n\n복구하지 않고 처음(Pi 연결)으로 갈까요?', warn=True):
+            return
+        if self.easy.overall() == 'RUN' and self.easy.items and self.easy.idx < len(self.easy.steps) - 1:
+            if not self.ask('이 장비 검사가 아직 끝나지 않았습니다.\n\n지금까지 결과만 저장하고 처음(Pi 연결)으로 갈까요?'):
+                return
         if self.can and self.can.get('running'):
             self.can_stop()
-        self.next_flow = 'wait' if self.svc.get('session') else 'save'
+        self.next_flow = 'wait' if self.svc.get('session') and not cut else 'save'
         self.next_flow_t = time.monotonic()
         self._next_flow_tick()
+
+    def _link_lost(self, why, tell):
+        """검사 모드에서 Pi가 꺼지거나 바뀜: 남은 옛 연결로 [검사 시작]을 보여 주지 않고 1단계(Pi 연결)로 간다."""
+        if self.stack.currentIndex() != 0 or self.next_flow or self.busy_svc or self.clone.get('running'):
+            return False
+        self.motor_stop()
+        self.easy.abort('중단됨 (연결 끊김)')
+        unrestored = self.svc.get('session')
+        self.next_flow = 'save'
+        self.note(f'처음(Pi 연결)으로 돌아감: {why}')
+        if tell or self.easy.items:
+            QMessageBox.warning(self, core.APP_NAME, f'{why}\n\n처음(Pi 연결)으로 돌아갑니다.\n지금까지 결과는 저장합니다.' + ('\n\n⚠ 운영 복구를 하지 못했습니다. 방금 장비가 아직 켜져 있으면 운영 프로그램이 멈춰 있으니 담당자를 부르세요.' if unrestored else ''))
+        return True
 
     def _next_flow_tick(self):
         """Drives [다음 장비 ▶] from the UI timer."""
@@ -1141,7 +1161,7 @@ class App(QMainWindow):
             if self.svc.get('session'):
                 if time.monotonic() - self.next_flow_t > 3 and self.svc_error:
                     self.next_flow = None
-                    QMessageBox.warning(self, core.APP_NAME, f'운영 복구를 하지 못해 다음 장비로 넘어가지 않았습니다.\n\n{core.error_detail(self.svc_error.lstrip("!"))}\n\n[다음 장비 검사 ▶]를 다시 누르세요. 계속 안 되면 담당자를 부르세요.')
+                    QMessageBox.warning(self, core.APP_NAME, f'운영 복구를 하지 못해 처음(Pi 연결)으로 가지 않았습니다.\n\n{core.error_detail(self.svc_error.lstrip("!"))}\n\n같은 버튼을 다시 누르세요. 계속 안 되면 담당자를 부르세요.')
                 return
             f = self.next_flow = 'save'
         if f == 'save':
@@ -1376,6 +1396,7 @@ class App(QMainWindow):
         self.e_retry.setEnabled(v['current'] >= 2 and idle)
         self.e_fail.setEnabled(idle)
         self.e_restart.setEnabled(idle)
+        self.e_first.setEnabled(idle and bool(self.ssh))
         inf = v['info']
         skey = self._seq_key()
         seq = self.easy.seq or core.seq_next(key=skey)
@@ -1806,6 +1827,8 @@ class App(QMainWindow):
         names = {'install': '설치', 'enter': '검사 시작', 'restore': '운영 복구'}
         if err is not None:
             fatal = isinstance(err, core.UserCancelled) or '서비스 키' in str(err) or '설치' in str(err) or '비밀번호' in str(err)
+            before = self.svc_error
+            self.svc_fails = self.svc_fails + 1 if action == 'status' else 0
             self.svc_error = ('!' if fatal else '') + str(err)
             self.conn_text.setText('설치 필요' if '설치' in str(err) else '연결 실패')
             if action != 'status' or str(err) != self.last_err:
@@ -1820,13 +1843,18 @@ class App(QMainWindow):
             if action in names:
                 QMessageBox.critical(self, core.APP_NAME, f'{names[action]} 실패\n\n{core.error_detail(err)}'
                                      + ('\n\n비밀번호를 확인하고 [설치 / 업데이트]를 다시 누르세요.' if action == 'install' and '비밀번호' in str(err) else ''))
+            elif action == 'status' and self.svc and not self.install_err and (fatal and not before.startswith('!') or self.svc_fails == 2 and not self.svc.get('session') and self.easy.idx > 0):
+                self._link_lost('Pi와 연결이 끊겼거나 다른 Pi로 바뀌었습니다.', bool(self.svc.get('session')))      # 검사 중(session)의 잠깐 끊김은 다시 붙기를 기다린다
             return
-        self.svc_error = ''
+        before, self.svc_error, self.svc_fails = self.svc_error, '', 0
         if action == 'install':
             self.install_err = self.bench_err = ''
         old, self.svc = self.svc, res or {}
         if not self.svc.get('ok') and 'session' not in self.svc:      # 상태를 못 읽었을 뿐 검사가 끝난 것은 아니다: STOP과 [운영 복구]를 남긴다
             self.svc.update({k: old[k] for k in ('session', 'board', 'detected_board') if k in old})
+        if action == 'status' and before and old.get('session') and self.svc.get('ok') and not self.svc.get('session'):
+            if self._link_lost('Pi가 다시 켜졌거나 다른 Pi로 바뀌었습니다.', True):
+                return
         rev = self.svc.get('service_revision')
         self.conn_text.setText(f'{ssh.host} 연결됨' + ('' if rev == core.REVISION else '  ·  상태 확인 필요' if self._pi_error() else '  ·  업데이트 필요'))
         if not self.svc.get('ok'):
