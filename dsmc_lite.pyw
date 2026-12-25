@@ -289,6 +289,7 @@ class App(QMainWindow):
         self.clone_t0 = None           # (이 PC 시계, %) 복제를 처음 본 때: 남은 시간 계산용
         self.can_watch_until = 0.0     # poll CAN results fast right after a job is started
         self.can_starting = False
+        self.start_err = ''            # 마지막 START를 보내지 못한 이유
         self.can_err = ''              # 마지막 CAN 작업을 시작하지 못한 이유
         self.can_started_t = 0.0
         self.busy_svc = None
@@ -1061,6 +1062,10 @@ class App(QMainWindow):
         if key == self.easy.product:
             self.e_tabs[key].setChecked(True)
             return
+        if self.next_flow or self.busy_svc:
+            QMessageBox.warning(self, core.APP_NAME, '진행 중인 작업이 있습니다.\n끝난 뒤 바꾸세요.')
+            self._easy_tabs_sync()
+            return
         if self.clone.get('running') and key != 'clone':
             QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중입니다.\n복제가 끝난 뒤 바꾸세요.')
             self._easy_tabs_sync()
@@ -1189,7 +1194,7 @@ class App(QMainWindow):
                     installing=self.busy_svc == 'install',
                     session=bool(s.get('session')), live=live, state=st, dec=core.decode_state(st) if st else None, can=self.can or {},
                     clone=self.clone, clone_lost=self.clone_lost,
-                    can_running=bool(self.can and self.can.get('running')) or self.can_starting, can_error=self.can_err, bench=self.live(need_stm=False),
+                    can_running=bool(self.can and self.can.get('running')) or self.can_starting, can_error=self.can_err, bench=self.live(need_stm=False), motor_error=self.start_err,
                     pi_error=self._pi_error(), ip=self.ip.text().strip(),
                     registered=self.registered_ids(), hostname=s.get('hostname', ''), autosave=self.e_autosave.isChecked(),
                     busy=bool(self.busy_svc or self.connecting or getattr(self, 'searching', False)), searching=bool(getattr(self, 'searching', False)))
@@ -1361,11 +1366,14 @@ class App(QMainWindow):
         for b in (self.e_fast_on, self.e_fast_off):
             b.setVisible(fast is not None)
             b.setEnabled(bool(fast) and not self.can_starting and not (self.can or {}).get('running'))
-        self.e_prev.setEnabled(v['prev_on'])
+        idle = not self.next_flow and not self.busy_svc      # 복구나 저장 중에 단계를 바꾸면 결과가 두 번 저장된다
+        self.e_prev.setEnabled(v['prev_on'] and idle)
         self.e_next.setEnabled(v['next_on'])
         self.e_next.setVisible(False)
         self.e_fail.setVisible(v['fail_on'])
-        self.e_retry.setEnabled(v['current'] >= 2)
+        self.e_retry.setEnabled(v['current'] >= 2 and idle)
+        self.e_fail.setEnabled(idle)
+        self.e_restart.setEnabled(idle)
         inf = v['info']
         skey = self._seq_key()
         seq = self.easy.seq or core.seq_next(key=skey)
@@ -1653,6 +1661,9 @@ class App(QMainWindow):
         host = self._host()
         if not host:
             return
+        if self.run_id or self._motor_busy() or self.easy.motor_active():     # 묻기 전에 먼저 멈춘다
+            self.motor_stop()
+            self.easy.abort('중단됨 (다시 연결)')
         other = bool(self.ssh and self.ssh.host != host)
         if other:                              # 다른 장비로 바꾸면 잃는 것을 먼저 알린다
             lose = (['지금 장비의 운영 프로그램이 멈춘 채로 남습니다. 먼저 [운영 복구]를 하세요.'] if self.svc.get('session') else []) + \
@@ -1663,8 +1674,6 @@ class App(QMainWindow):
             self.clone = {}
             self.clone_easy = self.clone_lost = False
         core.save_settings(ip=host)
-        if self.run_id or self._motor_busy():
-            self.motor_stop()
         self.can = None
         self.can_err = ''
         if self.ssh:
@@ -1806,7 +1815,9 @@ class App(QMainWindow):
         self.svc_error = ''
         if action == 'install':
             self.install_err = ''
-        self.svc = res or {}
+        old, self.svc = self.svc, res or {}
+        if not self.svc.get('ok') and 'session' not in self.svc:      # 상태를 못 읽었을 뿐 검사가 끝난 것은 아니다: STOP과 [운영 복구]를 남긴다
+            self.svc.update({k: old[k] for k in ('session', 'board', 'detected_board') if k in old})
         rev = self.svc.get('service_revision')
         self.conn_text.setText(f'{ssh.host} 연결됨' + ('' if rev == core.REVISION else '  ·  상태 확인 필요' if self._pi_error() else '  ·  업데이트 필요'))
         if not self.svc.get('ok'):
@@ -1885,6 +1896,7 @@ class App(QMainWindow):
             return
         rid = uuid.uuid4().hex
         self.run_id = rid
+        self.start_err = ''
         bench = self.bench
         direction = self.direction
         action = 'start_cw' if direction == 'cw' else 'start_ccw'
@@ -1900,9 +1912,8 @@ class App(QMainWindow):
         def done(res, err):
             if err:
                 self.run_id = None
+                self.start_err = str(err)
                 self.note(f'START 실패: {err}')
-            else:
-                pass
         self.background(go, done=done)
 
     def esc_stop(self):
@@ -2619,6 +2630,9 @@ class App(QMainWindow):
         else:
             title, _detail, level = core.stop_reason(m.get('message', ''))
             self.motor_reason.setText(('마지막 결과: ' if m.get('message') else '') + title)
+            if self.start_err:
+                title, level = 'START를 하지 못했습니다: ' + core.ko_error(self.start_err), 'stop'
+                self.motor_reason.setText(title)
             self._style(self.motor_reason, f'font-size:11pt; font-weight:bold; color:{RED if level == "alarm" else (AMBER if level == "stop" else INK)};')
             rows = core.start_checks(self.state, self.direction, can_run)
             ready = all(ok for ok, _ in rows)
@@ -2627,6 +2641,8 @@ class App(QMainWindow):
         self.motor_checks.setText('<br>'.join(f'{mark(ok)} {text}' for ok, text in rows))
 
     def closeEvent(self, event):
+        if self.easy.motor_active():          # 아래 묻는 창이 떠 있는 동안 다음 방향이 시작되면 안 된다
+            self.easy.abort('중단됨 (프로그램 종료)')
         if self.bench and (self.run_id or (self.state or {}).get('motor', {}).get('busy')):
             self.run_id = None
             try:

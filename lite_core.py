@@ -1023,11 +1023,11 @@ def can_status_text(status):
 
 def can_job_error(can, start_error=''):
     """CAN 작업이 아예 돌지 못했으면 그 이유, 아니면 ''.
-    'error threshold'는 선에 아무도 없을 때도 나오므로(ACK 없음) 급이기 무응답으로 본다."""
+    'error threshold'(ACK 없음)와 TX 오류는 검사 대상의 전원이나 배선 때문에도 나오므로 급이기 무응답으로 보고 재시도한다."""
     if start_error:
         return ko_error(start_error)
     s = str((can or {}).get('status') or '')
-    return ko_error(s[6:].strip()) if s.startswith('ERROR:') and 'threshold' not in s else ''
+    return ko_error(s[6:].strip()) if s.startswith('ERROR:') and not re.search('threshold|TX timeout|TX buffer busy', s) else ''
 
 
 def stop_reason(message):

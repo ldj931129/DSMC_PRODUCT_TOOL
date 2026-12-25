@@ -413,7 +413,7 @@ def motor_ends_itself(msg):
 
 
 check('current / FG protection cut the run short -> FAIL, never PASS: ' + motor_ends_itself('과전류 자동 정지 | STOP logic confirmed')[0], R.items['cw'][1] == 'FAIL' and '도중에 멈춤' in R.items['cw'][0])
-check('reached a position sensor -> still a normal end: ' + motor_ends_itself('마그네틱 센서 감지: END | 모터 정지')[0], R.items['cw'][1] == 'PASS')
+check('reached a position sensor -> still a normal end: ' + motor_ends_itself('마그네틱 센서 감지: END | STOP logic confirmed')[0], R.items['cw'][1] == 'PASS')
 
 
 def feeder_with(can_after, **ctx):
@@ -452,4 +452,28 @@ R.goto(6); tick(); R.saved_path = 'x.csv'; R.goto(3); tick()
 check('retest after the result -> judged and saved again', R.saved_path == '' and R.status['result'] == 'pending')
 v = R.tick(dict(connected=False, install_needed=True, pi_error='timed out', now=B.t)) if not R.goto(0) else None
 check('Pi state unknown is not called a new Pi: ' + v['say'], '새 Pi' not in v['say'] and v['action'] == '설치 / 업데이트')
+# ---- 별도 검토에서 찾은 경우
+fresh_motor_step(); motor_run_until(lambda: B.busy)
+while R.local['phase'] == 'run_cw': tick()
+_real = B.state; B.state = lambda: dict(_real(), motor=dict(busy=False, fault=False, message='MOTOR POWER DET LOW | STOP logic confirmed'))
+tick(); tick(); del B.state
+check('protection stop right at the end of the run time -> FAIL too: ' + R.items['cw'][0], R.items['cw'][1] == 'FAIL')
+check('normal ends are not "cut short"', not any(ef.cut_short(x) for x in ('', 'STOP 요청 | STOP logic confirmed', 'STOP logic confirmed', 'MCU 자체 정지 (거리 / 내부 조건 미확정) | encoder changed=True | 최대 전류 420 mA | STOP logic confirmed')))
+fresh_motor_step(); R.reset(); R.goto(5); FSTATE.clear(); NOACK.clear()
+for _ in range(10): tick(dt=1.0)
+R.fasting(True); tick(dt=1.0); tick(dt=1.0); tick(dt=1.0)
+assert R.status['feeder'] == 'pass', R.items
+R.fasting(False)
+check('절식 sent again: cannot go on before the answer', R.status['feeder'] == 'running')
+v = feeder_with(dict(running=False, rows=[], status='ERROR: TX timeout'))
+check('TX timeout (short on the board under test) -> retried like no answer, not blamed on the equipment', '검사 못 함' not in R.items['feeder'][0])
+R.reset(); R.goto(5); ACTIONS.clear()
+def scan_tick(dt, **ctx):
+    B.t += dt; st = B.state()
+    return R.tick(dict(CTX, now=B.t, state=st, dec=core.decode_state(st), can=dict(running=True, rows=[]), can_running='scan_t' in R.local, **ctx))
+scan_tick(1); scan_tick(1)
+for _ in range(20): scan_tick(1, bench=False)
+check('LAN lost during the search -> waits', R.items['feeder'][1] == 'WAIT')
+for _ in range(45): scan_tick(1, bench=False)
+check('... and in the end says the test could not run, not a bad feeder: ' + R.items['feeder'][0], '검사 못 함' in R.items['feeder'][0])
 print(f'\nALL {ok} PASS')

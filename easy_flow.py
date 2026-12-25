@@ -76,6 +76,13 @@ def load_cfg_file(path):
     return make_cfg(d)
 
 
+def cut_short(msg):
+    """모터가 끝난 뒤의 Pi 메시지에서 비정상 정지 이유만 꺼낸다. 정상 종료면 ''."""
+    normal = ('STOP 요청', '마그네틱 센서 감지', 'MCU 자체 정지', 'encoder changed', '최대 전류', 'STOP logic confirmed', 'No command sent')
+    odd = [p for p in (msg or '').split('|') if p.strip() and not p.strip().startswith(normal)]
+    return core.stop_reason(msg)[0] if odd else ''
+
+
 class Runner:
     def __init__(self, cfg=None, product='dsmc'):
         self.cfg = make_cfg(cfg)
@@ -259,6 +266,7 @@ class Runner:
         if self.key() == 'feeder' and L.get('phase') in ('fasting', 'done') and L.get('ok_ids') and self.on('fasting'):
             L.update(phase='fast_run', fast_req='on' if on else 'off')
             L.pop('fast_t', None)
+            self.status['feeder'] = 'running'        # 응답을 받기 전에는 다음 단계로 못 간다
 
     def save(self):
         self.pending_actions.append('save_csv')
@@ -268,6 +276,8 @@ class Runner:
         sts = [st for _, st in self.items.values()]
         if any(st == 'FAIL' for st in sts):
             return 'FAIL'
+        if 'WAIT' in sts:
+            return 'RUN'
         if self.status['result'] in ('running', 'pass') and sts:
             return 'PASS'
         return 'RUN'
@@ -565,7 +575,7 @@ class Runner:
             view.update(action='모터 시험 시작', action_on=L['can_start'])
         for d in ('cw', 'ccw'):
             if ph == f'go_{d}' and (d == 'cw' or (now - L.get('pause', 0) >= 1.0 and not running)):   # pause, and only once stopped
-                L.update({f'{d}_enc0': enc, f'{d}_pmax': 0, f'{d}_peak': 0, f'{d}_t0': now, f'{d}_seen': None})
+                L.update({f'{d}_enc0': enc, f'{d}_pmax': 0, f'{d}_peak': 0, f'{d}_t0': now, f'{d}_seen': None, 'msg0': m.get('message')})
                 self.pending_actions.append(f'motor_{d}')
                 L['phase'] = ph = f'run_{d}'
                 self.items[d] = ('구동 중…', 'WAIT')
@@ -582,7 +592,9 @@ class Runner:
                     L[f'{d}_tstop'] = now
                 elif L[f'{d}_seen'] is None and now - L[f'{d}_t0'] > 3.0:
                     self.pending_actions.append('motor_stop')
-                    self.items[d] = ('돌지 않음: ' + core.stop_reason(m.get('message'))[0][:40], 'FAIL')
+                    why = (core.ko_error(ctx['motor_error']) if ctx.get('motor_error') else      # 앞 구동의 메시지를 이유로 쓰지 않는다
+                           core.stop_reason(m['message'])[0] if m.get('message') and m['message'] != L['msg0'] else '응답 없음')
+                    self.items[d] = ('돌지 않음: ' + why[:60], 'FAIL')
                     L['phase'] = ph = 'go_ccw' if (d == 'cw' and self.on('ccw')) else 'done'
                     L['pause'] = now
                 elif not running and L[f'{d}_seen'] is not None:      # stopped by itself (sensor, protection)
@@ -590,8 +602,7 @@ class Runner:
                     L['phase'] = ph = f'stop_{d}'
                     L[f'{d}_tstop'] = now
                     msg = m.get('message') or ''        # 위치 센서 도달과 STM32 자체 정지만 정상 종료로 본다
-                    if msg and not any(x in msg for x in ('마그네틱 센서 감지', 'MCU 자체 정지')):
-                        L[f'{d}_early'] = core.stop_reason(msg)[0]
+                    L[f'{d}_early'] = cut_short(msg) or ('사용자 STOP' if 'STOP 요청' in msg else '')
             elif ph == f'stop_{d}':
                 L[f'{d}_pmax'] = max(L[f'{d}_pmax'], abs(enc))
                 if not running or now - L[f'{d}_tstop'] > 4.0:
@@ -600,8 +611,9 @@ class Runner:
                     bad = []
                     if running:
                         bad.append('정지 안 됨')
-                    if L.get(f'{d}_early'):          # protection cut the run short: never a PASS
-                        bad.append(f'도중에 멈춤: {L[d + "_early"]}')
+                    early = L.get(f'{d}_early') or ('' if running else cut_short(m.get('message')))     # 구동 시간이 끝나는 순간의 보호 정지도 놓치지 않는다
+                    if early:                        # protection cut the run short: never a PASS
+                        bad.append(f'도중에 멈춤: {early}')
                     if pulses < ENC:
                         bad.append('회전 펄스 없음')
                     if cur is not None and not (CMIN <= peak < CMAX):
@@ -662,6 +674,8 @@ class Runner:
             if ctx.get('can_running'):
                 L[key + '_run'] = True
             el = now - L[key + '_t']
+            if not ctx.get('bench', True) and el <= 60:      # 끊긴 동안은 옛 결과로 판정하지 않는다
+                return False
             return ((L.get(key + '_run') or el >= 1.5) and not ctx.get('can_running') and el > 0.8) or el > 60
 
         def start(key, action, ids):
@@ -682,6 +696,8 @@ class Runner:
             return True
 
         def job_error():
+            if not ctx.get('bench', True) or ctx.get('can_running'):
+                return '검사 서버 응답이 끊겼거나 CAN 작업이 끝나지 않습니다.'
             return core.can_job_error(can, ctx.get('can_error'))
 
         def cannot_test(item, why):

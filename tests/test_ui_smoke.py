@@ -677,6 +677,18 @@ try:
     app._easy_do('save_csv', app._easy_ctx()); ui.easy_flow.save_csv = _save
     check('result file open in Excel -> says to close it', '엑셀' in asked[-1])
     check('SD 복제 tab: green band says ready, not 검사 중', (lambda: (link(), setattr(app, 'svc_error', ''), app.stack.setCurrentIndex(0), app.easy.set_product('clone'), app._update_banner(), 'SD 복제 준비됨' in app.banner.text())[-1])())
+    # 별도 검토에서 찾은 경우
+    fb = link(); app.svc_error = ''; app.run_id = 'r'; app._on_svc(app.ssh, 'status', dict(ok=False, error='Cannot inspect all owners for /dev/ttyAMA0'), None)
+    check('one failed status reply: STOP and 운영 복구 stay available', app.bench is fb and app.svc.get('session'))
+    fb = link(); app.stack.setCurrentIndex(0); app.easy.set_product('dsmc'); app.easy.reset(); app.easy.goto(4); fb.busy = True; pump(.4); app.easy.local.update(phase='run_cw', cw_t0=time.monotonic(), cw_seen=time.monotonic(), cw_pmax=0, cw_peak=0, cw_enc0=0)
+    FakeBench.sent.clear(); app.ask = lambda *a, **k: (pump(1.8), False)[1]
+    app.closeEvent(types.SimpleNamespace(accept=lambda: None, ignore=lambda: None))
+    check('close question open: motor stopped, next direction never starts', 'stop' in FakeBench.sent and not any(str(x).startswith('start') for x in FakeBench.sent) and app.easy.items['cw'][1] == 'FAIL')
+    fb = link(); fb.busy = True; pump(.4); app.ip.setText('10.0.0.9'); FakeBench.sent.clear(); app.connect_pi()
+    check('connect to another Pi: motor stopped before the question', FakeBench.sent[:1] == ['stop'] and not fb.busy)
+    del app.ask
+    app.next_flow = 'restore'; app._easy_refresh()
+    check('restore running: 이전/다시/다시 검사 off', not app.e_prev.isEnabled() and not app.e_retry.isEnabled() and not app.e_restart.isEnabled()); app.next_flow = None
     app.svc_q = _q; app.svc = {}; app.ssh = None; app.bench = None; app.run_id = None
     ev = types.SimpleNamespace(accepted=None, accept=lambda: setattr(ev, 'accepted', True), ignore=lambda: setattr(ev, 'accepted', False))
     app.closeEvent(ev)
