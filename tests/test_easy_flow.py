@@ -155,7 +155,7 @@ for _ in range(10): v = tick(dt=1.0)
 items = {a: (b, c) for a, b, c in v['items']}
 check('6 feeder: scan 1~255 first, then talk only to the found 41,63: ' + items['급이기 통신'][0], ACTIONS.index('feeder_scan') < ACTIONS.index('feeder_read') and READ_IDS[-1] == [41, 63])
 check('feeder table: only 41,63 (291 from a bad cable ignored), with ID, FW and result', [ (f['id'], f['fw'], f['st']) for f in v['feeders']] == [(41, '2.1.0.2', 'ok'), (63, '2.1.0.2', 'ok')] and 'FW 2.1.0.2 × 2' in core.feeder_cards_html(v['feeders']))
-check('registered list ignored: 41,63 both talk -> 통신 PASS, IDs + FW shown: ' + items['급이기 통신'][0], items['급이기 통신'][1] == 'PASS' and items['급이기 통신'][0] == '통신 성공' and R.info['feeders'] == '2대 찾음 — 41,63 (FW 2.1.0.2)')
+check('registered list ignored: 41,63 both talk -> 통신 PASS, IDs + FW shown: ' + items['급이기 통신'][0], items['급이기 통신'][1] == 'PASS' and items['급이기 통신'][0] == '통신 성공' and R.info['feeders'] == '2대 찾음: 41,63 (FW 2.1.0.2)')
 check('fasting is NOT sent by itself: ON/OFF buttons wait', v['fasting'] is True and not FAST_IDS and items['급이기 절식'][1] == 'WAIT' and not v['next_on'])
 NOACK = {63}
 R.fasting(True)
@@ -169,7 +169,7 @@ items = {a: (b, c) for a, b, c in v['items']}
 check('[절식 OFF] -> only 41 is 절식 now, so only 41 toggled; 63 already 해제: ' + items['급이기 절식'][0], FAST_IDS[-1] == ('off', [41]) and items['급이기 절식'] == ('절식 OFF ACK 1/1대 · 이미 해제 1대', 'PASS') and v['steps'][5][1] == 'pass' and FSTATE == {41: 0})
 R.fasting(False)
 for _ in range(5): v = tick(dt=1.0)
-check('[절식 OFF] again: all already 해제 -> nothing sent, PASS', len(FAST_IDS) == 2 and {a: (b, c) for a, b, c in v['items']}['급이기 절식'] == ('이미 모두 해제 — 안 보냄', 'PASS'))
+check('[절식 OFF] again: all already 해제 -> nothing sent, PASS', len(FAST_IDS) == 2 and {a: (b, c) for a, b, c in v['items']}['급이기 절식'] == ('이미 모두 해제 (보내지 않음)', 'PASS'))
 NOACK = {63}; R.fasting(True)
 for _ in range(5): v = tick(dt=1.0)
 NOACK = set()
@@ -227,7 +227,7 @@ for _ in range(10):
     v = tick(dt=1.0)
     if R.local.get('phase') in ('done', 'fasting'): break
 it = {a: (b, c) for a, b, c in v['items']}
-check('[재시도] fails again -> FAIL, says feeder or DSMC may be bad: ' + it['급이기 통신'][0], READ_IDS[-1] == [63] and len(READ_IDS) == 5 and it['급이기 통신'][1] == 'FAIL' and it['급이기 통신'][0] == '통신 실패' and '급이기 불량 또는 DSMC 불량' in R.info['feeders'])
+check('[재시도] fails again -> FAIL, says feeder or DSMC may be bad: ' + it['급이기 통신'][0], READ_IDS[-1] == [63] and len(READ_IDS) == 5 and it['급이기 통신'][1] == 'FAIL' and it['급이기 통신'][0] == '통신 실패' and '급이기 또는 DSMC 불량' in R.info['feeders'])
 R.fasting(True)
 for _ in range(5): v = tick(dt=1.0)
 check('fasting goes only to the one that communicated (41); step stays FAIL', FAST_IDS[-1] == ('on', [41]) and v['steps'][5][1] == 'fail')
@@ -264,7 +264,7 @@ CTX['live'] = False
 for _ in range(5): tick()
 CTX['live'] = True
 for _ in range(20): tick()
-check('STM32 drops out mid-run: stop sent, FAIL "응답 끊김", no CCW', 'motor_stop' in ACTIONS and 'motor_ccw' not in ACTIONS and '끊김' in R.items['cw'][0])
+check('STM32 drops out mid-run: stop sent, FAIL "응답 끊김", no CCW', 'motor_stop' in ACTIONS and 'motor_ccw' not in ACTIONS and '끊겨' in R.items['cw'][0])
 
 class Stuck(Board):
     pass
@@ -391,4 +391,105 @@ R.press(); v = tick(); v = tick()
 check('[다음 카드 복제] -> same Pi, ready again', R.key() == 'clone' and v['action'] == '복제 시작')
 R.press_alt(); tick()
 check('[끝내기 · 운영 복구] -> next_unit', ACTIONS[-1] == 'next_unit')
+# ---- 1.9.15 점검에서 찾은 오류
+CTX.pop('clone', None); CTX.update(connected=True, session=True, live=True); R = ef.Runner(); tick()
+fresh_motor_step(); motor_run_until(lambda: B.busy); n = ACTIONS.count('motor_stop')
+R.reset(); tick()
+check('[이 장비 다시 검사] while the motor turns -> STOP sent', ACTIONS.count('motor_stop') == n + 1 and not B.busy)
+fresh_motor_step(); motor_run_until(lambda: B.busy); n = ACTIONS.count('motor_stop')
+R.set_product('clone'); tick()
+check('changing the tab while the motor turns -> STOP sent', ACTIONS.count('motor_stop') == n + 1)
+R.set_product('dsmc')
+
+
+def motor_ends_itself(msg):
+    """CW runs 4 s with good pulses / current, then stops by itself with this Pi message."""
+    fresh_motor_step(); motor_run_until(lambda: B.busy)
+    for _ in range(18): tick()
+    B.busy = False; B.coils &= ~(1 << 7); B.regs[20] = 0
+    real = B.state; B.state = lambda: dict(real(), motor=dict(busy=False, fault=False, message=msg))
+    tick(); tick(); del B.state
+    return R.items['cw']
+
+
+check('current / FG protection cut the run short -> FAIL, never PASS: ' + motor_ends_itself('과전류 자동 정지 | STOP logic confirmed')[0], R.items['cw'][1] == 'FAIL' and '도중에 멈춤' in R.items['cw'][0])
+check('reached a position sensor -> still a normal end: ' + motor_ends_itself('마그네틱 센서 감지: END | STOP logic confirmed')[0], R.items['cw'][1] == 'PASS')
+
+
+def feeder_with(can_after, **ctx):
+    """Feeder step whose CAN job never really runs (can_after = what the Pi reports)."""
+    global tick
+    B.__dict__.update(Board().__dict__); CTX.update(session=True, live=True); R.reset(); R.goto(5); ACTIONS.clear(); t = B.t
+    for _ in range(12):
+        B.can = can_after; B.t += 1.0; st = B.state()
+        v = R.tick(dict(CTX, now=B.t, state=st, dec=core.decode_state(st), can=B.can, can_running=B.can['running'], **ctx)); ACTIONS.extend(v['actions'])
+    return v
+
+
+OLD = [['41 (0x029)', 'APP PASS', '0x029', '', 1, '', '2.1.0.2']]
+v = feeder_with(dict(running=False, rows=OLD, status='Done'), can_error='CAN busy')
+check('CAN job refused -> old rows are not taken as this board: ' + R.items['feeder'][0], R.items['feeder'][1] == 'FAIL' and '검사 못 함' in R.items['feeder'][0] and '검사하지 못했습니다' in v['say'])
+v = feeder_with(dict(running=False, rows=[], status='ERROR: MCP2515 mode change failed'))
+check('CAN chip error -> says the test could not run, not "feeder bad"', '검사 못 함' in R.items['feeder'][0] and ACTIONS.count('feeder_scan') == 1)
+v = feeder_with(dict(running=True, rows=OLD))
+check('another CAN job running -> waits, starts nothing', not ACTIONS and '기다리는 중' in v['say'])
+v = feeder_with(dict(running=False, rows=OLD), bench=False)
+check('no bench server -> waits, starts nothing', not ACTIONS and R.status['feeder'] == 'running')
+R = ef.Runner(ef.make_cfg({'items': {'feeder': False}})); FAST_IDS.clear(); FSTATE.clear(); FSTATE[41] = 1; READ_IDS.clear()
+B.__dict__.update(Board().__dict__); R.goto(5)
+for _ in range(10): v = tick(dt=1.0)
+R.fasting(True)
+for _ in range(6): v = tick(dt=1.0)
+check('only 절식 on: state is read first, a feeder already 절식 중 is not toggled off', FAST_IDS == [('on', [63])] and FSTATE == {41: 1, 63: 1} and R.items['fasting'][1] == 'PASS' and 'feeder' not in R.items)
+R = ef.Runner(); R.reset(); B.can = dict(running=True, rows=[['0', 'LOOPBACK PASS', '', '', '', '', '']]); ACTIONS.clear()
+v = tick(); v = tick()
+check('auto step: earlier CAN job running -> loopback waits, old result not used', 'can_loopback' not in ACTIONS and R.items['loop'][1] == 'WAIT')
+R.goto(3); tick(); CTX['live'] = False
+for _ in range(60): tick(dt=1.0)
+CTX['live'] = True; tick()
+check('sensor time only counts while the board answers', R.items['zp'][1] == 'WAIT')
+R.goto(6); tick(); R.saved_path = 'x.csv'; R.goto(3); tick()
+check('retest after the result -> judged and saved again', R.saved_path == '' and R.status['result'] == 'pending')
+v = R.tick(dict(connected=False, install_needed=True, pi_error='timed out', now=B.t)) if not R.goto(0) else None
+check('Pi state unknown is not called a new Pi: ' + v['say'], '새 Pi' not in v['say'] and v['action'] == '설치 / 업데이트')
+# ---- 별도 검토에서 찾은 경우
+fresh_motor_step(); motor_run_until(lambda: B.busy)
+while R.local['phase'] == 'run_cw': tick()
+_real = B.state; B.state = lambda: dict(_real(), motor=dict(busy=False, fault=False, message='MOTOR POWER DET LOW | STOP logic confirmed'))
+tick(); tick(); del B.state
+check('protection stop right at the end of the run time -> FAIL too: ' + R.items['cw'][0], R.items['cw'][1] == 'FAIL')
+check('normal ends are not "cut short"', not any(ef.cut_short(x) for x in ('', 'STOP 요청 | STOP logic confirmed', 'STOP logic confirmed', 'MCU 자체 정지 (거리 / 내부 조건 미확정) | encoder changed=True | 최대 전류 420 mA | STOP logic confirmed')))
+fresh_motor_step(); R.reset(); R.goto(5); FSTATE.clear(); NOACK.clear()
+for _ in range(10): tick(dt=1.0)
+R.fasting(True); tick(dt=1.0); tick(dt=1.0); tick(dt=1.0)
+assert R.status['feeder'] == 'pass', R.items
+R.fasting(False)
+check('절식 sent again: cannot go on before the answer', R.status['feeder'] == 'running')
+v = feeder_with(dict(running=False, rows=[], status='ERROR: TX timeout'))
+check('TX timeout (short on the board under test) -> retried like no answer, not blamed on the equipment', '검사 못 함' not in R.items['feeder'][0])
+R.reset(); R.goto(5); ACTIONS.clear()
+def scan_tick(dt, **ctx):
+    B.t += dt; st = B.state()
+    return R.tick(dict(CTX, now=B.t, state=st, dec=core.decode_state(st), can=dict(running=True, rows=[]), can_running='scan_t' in R.local, **ctx))
+scan_tick(1); scan_tick(1)
+for _ in range(20): scan_tick(1, bench=False)
+check('LAN lost during the search -> waits', R.items['feeder'][1] == 'WAIT')
+for _ in range(45): scan_tick(1, bench=False)
+check('... and in the end says the test could not run, not a bad feeder: ' + R.items['feeder'][0], '검사 못 함' in R.items['feeder'][0])
+fresh_motor_step(); motor_run_until(lambda: R.local.get('cw_seen') is not None)
+for _ in range(20): tick()
+B.busy = False; B.coils &= ~(1 << 7); B.t = R.local['cw_seen'] + R.cfg['motor_run_s'] - .2     # protection stop in the very last poll
+_real = B.state; B.state = lambda: dict(_real(), motor=dict(busy=False, fault=False, message='F.G 펄스 없음 자동 정지 | STOP logic confirmed'))
+tick(); assert R.local['phase'] == 'stop_cw'
+B.state = lambda: dict(_real(), motor=dict(busy=False, fault=False, message='STOP logic confirmed')); tick(); del B.state
+check('our own STOP erased the protection message -> still FAIL: ' + R.items['cw'][0], R.items['cw'][1] == 'FAIL' and '도중에 멈춤' in R.items['cw'][0])
+R.reset(); R.goto(5); FSTATE.clear()
+for _ in range(10): tick(dt=1.0)
+R.fasting(True); tick(dt=1.0, can_error='CAN busy'); tick(dt=1.0, can_error='CAN busy'); v = tick(dt=1.0, can_error='CAN busy'); n = len(FAST_IDS); R.fasting(False); v = tick(dt=1.0, can_error='CAN busy')
+check('절식 result unknown -> FAIL, no more ON / OFF until read again', R.items['fasting'][1] == 'FAIL' and v['fasting'] is None and len(FAST_IDS) == n and R.local['phase'] == 'done')
+R.reset(); R.goto(1)
+R.tick(dict(CTX, now=0.0, live=False, state=None, dec=None, session=True, bench_error='X')); v = R.tick(dict(CTX, now=11.0, live=False, state=None, dec=None, session=True, bench_error='X'))
+check('검사 서버에 닿지 못하면 보드 탓으로 안내하지 않음', v['say'] == 'X' and v['action'] == '운영 복구')
+R.tick(dict(CTX, now=12.0, live=False, state=None, dec=None, session=False, bench_error='X', install_needed=True)); v = R.tick(dict(CTX, now=13.0, live=False, state=None, dec=None, session=False, bench_error='X', install_needed=True))
+check('... 복구한 뒤에는 [설치 / 업데이트]가 나옴', v['action'] == '설치 / 업데이트' and v['action_on'])
 print(f'\nALL {ok} PASS')

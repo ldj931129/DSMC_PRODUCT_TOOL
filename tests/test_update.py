@@ -149,5 +149,5 @@ try:
     U.check_latest(CFG, opener=bad_cert)
     check('certificate failure raises', False)
 except U.UpdateError as e:
-    check('certificate failure -> readable hint: ' + str(e)[:60], 'HTTPS 인증서 확인 실패' in str(e) and 'github.com' in str(e))
+    check('certificate failure -> readable hint: ' + str(e)[:60], 'HTTPS 인증서를 확인하지 못했습니다' in str(e) and 'github.com' in str(e))
 print(f'\nALL {ok} PASS')

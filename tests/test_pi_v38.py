@@ -149,12 +149,13 @@ if os.name == 'posix':      # run the key lines of install_pi.sh on a temp home 
     import shutil, subprocess
     _h = pathlib.Path(_t.mkdtemp()); (_h / '.ssh').mkdir(); (_h / '.ssh' / 'authorized_keys').write_text('# old key without newline')
     _h.chmod(0o777)
-    _keys = _su[_su.index('chmod go-w'):_su.index('systemctl daemon-reload')].replace('/home/pi', str(_h)).replace('sudo -u pi ', '')
+    _keys = _su[_su.index('chmod go-w'):_su.index('systemctl daemon-reload')].replace('sudo -u pi ', '')
     for _ in range(2):
-        subprocess.run(['bash', '-euo', 'pipefail', '-c', 'type=ssh-ed25519; key=AAAA\n' + _keys], check=True)
+        subprocess.run(['bash', '-euo', 'pipefail', '-c', f'type=ssh-ed25519; key=AAAA; home={_h}\n' + _keys], check=True)
     _ls = (_h / '.ssh' / 'authorized_keys').read_text().splitlines()
     check('install: home not writable by others (sshd would refuse the key)', _h.stat().st_mode & 0o022 == 0)
     check('install: key on its own line, added once', len(_ls) == 2 and _ls[0] == '# old key without newline' and _ls[1].startswith('restrict,command='))
+    check('install: home folder comes from passwd, not a fixed /home/pi', 'home=$(getent passwd pi' in _su and '/home/pi/.ssh' not in _su)
     shutil.rmtree(_h)
 
 

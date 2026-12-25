@@ -11,6 +11,7 @@ class Key:
     def __init__(self, raw): self.raw = raw
     def asbytes(self): return self.raw
     def get_name(self): return 'ssh-ed25519'
+    def values(self): return [self]
     def __eq__(self, o): return isinstance(o, Key) and o.raw == self.raw
 
 
@@ -29,6 +30,7 @@ class HostKeys(dict):
 class BadHostKeyException(Exception):
     def __init__(self, h, key, expected): super().__init__('bad key'); self.key, self.expected_key = key, expected
 class AuthenticationException(Exception): pass
+class BadAuthenticationType(AuthenticationException): pass
 class MissingHostKeyPolicy: pass
 class Ed25519Key:
     @staticmethod
@@ -63,6 +65,11 @@ class Sftp:
 
 
 class Transport:
+    def open_session(self, timeout=None):
+        if SERVER.pop('half_dead', None): raise EOFError()
+        return Chan(b'', 0)
+    def set_keepalive(self, s): SERVER['keepalive'] = s
+    def getpeername(self): return SERVER.get('peer', ('192.168.0.82', 22))
     def is_active(self): return True
 
 
@@ -73,6 +80,7 @@ class SSHClient:
     def save_host_keys(self, f): self.keys.save(f)
     def set_missing_host_key_policy(self, p): self.policy = p
     def connect(self, host, **kw):
+        if SERVER.get('auth_error'): raise SERVER['auth_error']
         k = Key(SERVER['hostkey'])
         if host not in self.keys:
             self.policy.missing_host_key(self, host, k)
@@ -86,6 +94,10 @@ class SSHClient:
     def open_sftp(self): return Sftp()
     def exec_command(self, cmd, timeout=None):
         SERVER['commands'].append(cmd)
+        if cmd.startswith('sudo -n') and SERVER.get('sudo_n'):
+            return Stdin(), Out(json.dumps(SERVER['status']).encode()), Out(b'')
+        if cmd == 'status' and SERVER.get('stderr'):
+            return Stdin(), Out(b''), Out(SERVER['stderr'])
         if cmd in ('status', 'enter', 'restore'):
             if SERVER.get('drop') and SERVER['drop'] > 0:
                 SERVER['drop'] -= 1; raise EOFError('connection dropped')
@@ -93,12 +105,12 @@ class SSHClient:
         if 'sshd -T' in cmd:
             return Stdin(), Out(SERVER['diag']), Out(b'')
         if cmd.startswith('mktemp'):
-            return Stdin(), Out(b'/home/pi/dsmc-lite-install.AbCd1234'), Out(b'')
+            return Stdin(), Out(b'/tmp/dsmc-lite-install.AbCd1234'), Out(b'')
         return Stdin(), Out(b''), Out(b'')
 
 
 sys.modules['paramiko'] = types.SimpleNamespace(SSHClient=SSHClient, HostKeys=HostKeys, BadHostKeyException=BadHostKeyException,
-                                                AuthenticationException=AuthenticationException, MissingHostKeyPolicy=MissingHostKeyPolicy, Ed25519Key=Ed25519Key)
+                                                AuthenticationException=AuthenticationException, BadAuthenticationType=BadAuthenticationType, MissingHostKeyPolicy=MissingHostKeyPolicy, Ed25519Key=Ed25519Key)
 import lite_core as core
 
 ok = 0
@@ -128,7 +140,7 @@ res = s.install('pw', lambda pct, m: progress.append(pct))
 check('new host asked once with SHA256 fingerprint', asked[-1][0] == 'new' and asked[-1][1].startswith('SHA256:'))
 check('all Pi files + public key uploaded', len(SERVER['puts']) == len(core.PI_FILES) + 1)
 check('sudo install uses stdin password', any(c.startswith('sudo -S') for c in SERVER['commands']) and SERVER['stdin'] == 'pw\n')
-check('temp folder removed', any(c.startswith('rm -rf -- /home/pi/dsmc-lite-install') for c in SERVER['commands']))
+check('temp folder removed', any(c.startswith('rm -rf -- /tmp/dsmc-lite-install') for c in SERVER['commands']))
 check('status after install ok, progress reaches 100', res['ok'] and progress[-1] == 100)
 key, pub = core.key_paths()
 check('ed25519 key generated in OpenSSH format', pub.read_text().startswith('ssh-ed25519 ') and b'OPENSSH PRIVATE KEY' in key.read_bytes())
@@ -170,12 +182,58 @@ def install_error(diag):
         return str(e)
     return ''
 m5 = install_error(b'Authentication refused: bad ownership or modes for directory /home/pi\nsecret pw here')
-check('refused after install: folder permission named', '폴더 권한' in m5 and '/home/pi' in m5 and '아직 설치되지' not in m5)
+check('refused after install: folder permission named', '폴더 권한' in m5 and '/home/pi' in m5 and '아직 없습니다' not in m5)
 check('refused after install: still an install-needed error, password hidden', '서비스 키' in m5 and '비밀번호' not in m5 and 'pw' not in m5)
 check('refused after install: sshd setting named', 'PubkeyAuthentication no' in install_error(b'pubkeyauthentication no\nauthorizedkeysfile .ssh/authorized_keys'))
 check('refused after install: other key file named', '/etc/ssh/keys' in install_error(b'pubkeyauthentication yes\nauthorizedkeysfile /etc/ssh/keys/%u'))
-check('refused after install: unknown reason says so', '찾지 못함' in install_error(b'pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys'))
+check('refused after install: unknown reason says so', '찾지 못했습니다' in install_error(b'pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys'))
+check('refused after install: AuthenticationMethods named', 'publickey,password' in install_error(b'authenticationmethods publickey,password'))
+check('AuthenticationMethods any is not a reason', '찾지 못했습니다' in install_error(b'authenticationmethods any'))
+
+# the Pi refuses the key but the password works: this connection goes on with the password
+SERVER['sudo_n'] = True; SERVER['diag'] = b'pubkeyauthentication no'
+s = core.Ssh('192.168.0.82', trust(True))
+res = s.install('pw', lambda *a: None)
+check('key refused: install succeeds over the password, reason kept', res['ok'] and 'PubkeyAuthentication no' in res['key_note'] and 'pw' not in res['key_note'])
+try:
+    s.install('typo', lambda *a: None); m7 = ''
+except RuntimeError as e:
+    m7 = str(e)
+check('key refused, reinstall with a typo: says password, working login kept', '비밀번호 인증 실패' in m7 and s.password == 'pw')
+s.close(); s.service('enter')
+check('key refused: later actions use the same fixed sudo command, also after a reconnect', SERVER['commands'][-1] == 'sudo -n /usr/local/sbin/dsmc-service-control enter')
+SERVER['password'] = 'other'; s.close()
+try:
+    s.service('status'); m6 = ''
+except core.KeyRejected as e:
+    m6 = str(e)
+check('another Pi behind the same address -> install needed, old password forgotten', '설치' in m6 and s.password is None)
+SERVER['password'] = 'pw'; SERVER['sudo_n'] = False
 SERVER['key_ok'] = True
+
+def status_error(password=None):
+    try:
+        x = core.Ssh('192.168.0.82', trust(True))
+        x.install(password, lambda *a: None) if password else x.service('status')
+    except RuntimeError as e:
+        return e
+for text in ('Authentication timeout.', 'Authentication failed: transport shut down or saw EOF'):
+    SERVER['auth_error'] = AuthenticationException(text)
+    e1, e2 = status_error(), status_error('pw')
+    check('dropped during login is a connection error, not a bad key / password: ' + text, not isinstance(e1, core.KeyRejected) and '연결하지 못했습니다' in core.ko_error(e1) and '비밀번호' not in str(e2))
+SERVER['auth_error'] = BadAuthenticationType('Bad authentication type')
+check('Pi without password login says so', 'PasswordAuthentication' in str(status_error('pw')))
+SERVER['auth_error'] = None
+SERVER['stderr'] = b'sudo: /usr/local/sbin/dsmc-service-control: command not found'
+check('Pi program missing -> install needed', isinstance(status_error(), core.KeyRejected))
+SERVER['stderr'] = b''
+check('idle connection is kept alive (a pulled cable is noticed)', SERVER['keepalive'] > 0)
+s = core.Ssh('192.168.0.82', trust(True)); s.service('status'); SERVER['half_dead'] = True; n0 = SERVER['commands'].count('enter')
+check('dead connection found before sending: enter goes out once on a new one', s.service('enter')['ok'] and SERVER['commands'].count('enter') == n0 + 1)
+SERVER['peer'] = ('fe80::7', 22, 0, 12)
+s = core.Ssh('dsmcMP2.local', trust(True)); s.service('status')
+check('name connected over IPv6 link-local: peer keeps its scope', s.peer == 'fe80::7%12')
+SERVER.pop('peer')
 SERVER['drop'] = 1; n0 = SERVER['commands'].count('status')
 r = core.Ssh('192.168.0.82', trust(True)).service('status')
 check('status retried once after a dropped connection', r['ok'] and SERVER['commands'].count('status') == n0 + 2)
@@ -195,7 +253,10 @@ known = core.app_dir() / 'known_hosts'
 known.write_text(known.read_text() + '10.0.0.9 ssh-ed25519 OTHER\n')
 SERVER['hostkey'] = b'KEY-C'
 core.Ssh('192.168.0.82', trust(True)).service('status')
-check('key replacement keeps other hosts', '10.0.0.9' in known.read_text() and 'KEY-C' in known.read_text() and 'KEY-B' not in known.read_text())
+check('key replacement keeps other hosts', '10.0.0.9' in known.read_text() and 'KEY-C' in known.read_text() and '192.168.0.82 ssh-ed25519 KEY-B' not in known.read_text())
+key.write_bytes(b'')
+core.ensure_key()
+check('damaged key file set aside and made again', key.read_bytes().startswith(b'-----BEGIN OPENSSH') and pathlib.Path(str(key) + '.bad').exists())
 try:
     core.check_ip('192.168.0.300'); badip = False
 except ValueError:

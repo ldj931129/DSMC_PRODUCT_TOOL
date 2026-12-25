@@ -153,10 +153,10 @@ class CurrentGraph(QWidget):
             p.drawText(2, yy + 4, f'{ma}')
         p.setPen(pen(RED, 1, dash=True))
         p.drawLine(left, int(y(OC_LIMIT)), w - right, int(y(OC_LIMIT)))
-        p.drawText(w - right - 92, int(y(OC_LIMIT)) - 3, '자동정지 1250')
+        p.drawText(w - right - 92, int(y(OC_LIMIT)) - 3, '자동 정지 1250')
         p.setPen(QColor(MUTED))
-        p.drawText(left, h - 4, f'-{GRAPH_SECONDS}s')
-        p.drawText(w - right - 26, h - 4, 'now')
+        p.drawText(left, h - 4, f'{GRAPH_SECONDS}초 전')
+        p.drawText(w - right - 26, h - 4, '지금')
         if len(self.points) >= 2:
             now = self.points[-1][0]
             poly = QPolygonF([QPointF(left + pw * (1 - (now - t) / GRAPH_SECONDS), y(ma)) for t, ma in self.points])
@@ -271,6 +271,8 @@ class App(QMainWindow):
         self.bench = None
         self.svc = {}
         self.svc_error = ''
+        self.svc_fails = 0             # 상태 확인이 잇달아 실패한 횟수
+        self.bench_err = ''            # SSH는 되는데 검사 서버(HTTP)에 닿지 못한 이유
         self.install_err = ''          # last failed install (inspection mode shows it on step 1 and offers the button again)
         self.last_err = ''
         self.state = None
@@ -286,8 +288,11 @@ class App(QMainWindow):
         self.clone_easy = False        # the pending scan / start was asked from the 검사 모드 SD 복제 tab
         self.clone_lost = False        # the last clone-status call failed
         self.clone_checked = None      # ssh object the clone state was last checked for
+        self.clone_t0 = None           # (이 PC 시계, %) 복제를 처음 본 때: 남은 시간 계산용
         self.can_watch_until = 0.0     # poll CAN results fast right after a job is started
         self.can_starting = False
+        self.start_err = ''            # 마지막 START를 보내지 못한 이유
+        self.can_err = ''              # 마지막 CAN 작업을 시작하지 못한 이유
         self.can_started_t = 0.0
         self.busy_svc = None
         self.run_id = None
@@ -372,7 +377,7 @@ class App(QMainWindow):
         saved = core.load_settings().get('board', '자동 감지')
         self.board.setCurrentText(saved if saved in ('자동 감지', '1.3', '1.8') else '자동 감지')
         self.board.currentTextChanged.connect(lambda t: core.save_settings(board=t))
-        self.board.setToolTip('DSMC 보드 버전. 보통은 [자동 감지] 그대로 둡니다')
+        self.board.setToolTip('DSMC 보드 버전입니다. 보통은 [자동 감지] 그대로 두세요')
         tl.addWidget(self.board)
         self.detected = label('')
         tl.addWidget(self.detected)
@@ -388,7 +393,7 @@ class App(QMainWindow):
         self.b_connect.clicked.connect(self.connect_pi)
         tl.addWidget(self.b_connect)
         self.b_search = button('IP 검색')
-        self.b_search.setToolTip('같은 네트워크 · 이름(dsmcMP2.local) · ARP · IPv6 링크로컬(1:1 직결)로 Pi를 찾습니다')
+        self.b_search.setToolTip('Pi의 IP를 자동으로 찾습니다\n공유기 연결과 PC 직접 연결을 모두 찾습니다')
         self.b_search.clicked.connect(self.search_pi)
         tl.addWidget(self.b_search)
         self.sep2 = vsep()
@@ -398,21 +403,21 @@ class App(QMainWindow):
         self.b_install.clicked.connect(self.install)
         tl.addWidget(self.b_install)
         self.b_clone = button('SD 복제')
-        self.b_clone.setToolTip('이 Pi의 SD카드를 Pi USB 리더에 꽂은 새 SD카드로 복제합니다 (호스트네임 그대로)\n[검사 시작] 상태에서 사용')
+        self.b_clone.setToolTip('이 Pi의 SD카드를 새 카드로 복제합니다. 장비 이름은 그대로입니다\n새 카드를 USB 리더로 Pi에 꽂고, [검사 시작]을 누른 뒤 사용하세요')
         self.b_clone.clicked.connect(self.clone_click)
         tl.addWidget(self.b_clone)
         tl.addStretch(1)
         self.b_icfg = button('검사 설정')
-        self.b_icfg.setToolTip('검사 모드에서 할 항목(켜기/끄기)과 판정 기준값 · 파일로 저장/불러오기')
+        self.b_icfg.setToolTip('검사 모드에서 검사할 항목과 판정 기준을 정합니다')
         self.b_icfg.clicked.connect(self.inspect_settings)
         tl.addWidget(self.b_icfg)
         self.b_upd_cfg = button('업데이트 설정')
-        self.b_upd_cfg.setToolTip('툴 업데이트를 받을 GitHub 저장소와 읽기 토큰')
+        self.b_upd_cfg.setToolTip('프로그램 업데이트를 받을 GitHub 저장소와 읽기 토큰을 정합니다')
         self.b_upd_cfg.clicked.connect(self.update_settings)
         tl.addWidget(self.b_upd_cfg)
 
         self.log_win = QWidget()                  # log: its own window, opened with [로그]
-        self.log_win.setWindowTitle(f'{core.APP_NAME} — 작업 로그')
+        self.log_win.setWindowTitle(f'{core.APP_NAME} 작업 로그')
         self.log_win.resize(860, 420)
         lv = QVBoxLayout(self.log_win)
         self.log = QPlainTextEdit()
@@ -420,15 +425,15 @@ class App(QMainWindow):
         self.log.setMaximumBlockCount(1000)
         lv.addWidget(self.log)
         self.b_update = button('업데이트 확인')
-        self.b_update.setToolTip('GitHub에서 툴 새 버전을 확인하고 받습니다 (받으면 프로그램이 다시 켜짐)')
+        self.b_update.setToolTip('프로그램의 새 버전을 확인합니다\n설치하면 프로그램이 다시 켜집니다')
         self.b_update.clicked.connect(self.update_click)
         hl.addWidget(self.b_update)
         self.b_logwin = button('로그')
-        self.b_logwin.setToolTip('작업 로그 창 열기 (연결 · 검사 · 모터 · CAN 기록)')
+        self.b_logwin.setToolTip('연결, 검사, 모터, CAN 작업 기록을 봅니다')
         self.b_logwin.clicked.connect(self.show_log)
         hl.addWidget(self.b_logwin)
         self.b_mode = button('개발자 모드')
-        self.b_mode.setToolTip('검사 모드 ↔ 개발자 모드(상세 화면) 전환')
+        self.b_mode.setToolTip('검사 모드와 개발자 모드(상세 화면)를 바꿉니다')
         self.b_mode.clicked.connect(self.toggle_mode)
         hl.addWidget(self.b_mode)
         outer.addWidget(head)
@@ -484,7 +489,7 @@ class App(QMainWindow):
         bl.addLayout(cols, 1)
 
         # status column — click any name for its explanation
-        f, lay = card('실시간 상태', '0.2초마다 갱신\n초록 = 켜짐 · 회색 = 꺼짐 · 빨강 = 이상 · 파랑 = 정보\n이름을 누르면 그 항목 설명')
+        f, lay = card('실시간 상태', '0.2초마다 새로 고칩니다.\n초록: 켜짐\n회색: 꺼짐\n빨강: 이상\n파랑: 정보\n이름을 누르면 설명이 나옵니다.')
         pills = QHBoxLayout()              # position sensors: big, impossible to miss
         pills.setSpacing(6)
         self.sensor_pills = []
@@ -541,9 +546,9 @@ class App(QMainWindow):
         cols.addWidget(f, 3)
 
         # motor column
-        f, lay = card('모터', '순서: [검사 시작] → CW/CCW 선택 → 체크 모두 ✓ → [START]\n정지: [STOP] 또는 Esc 키 (어디서든 동작)\n\n'
-                             '✗ 해결\n· 위치 센서 감지: 손으로 살짝 옮긴 뒤 시작\n· 모터 전원 OFF: 24V·퓨즈·커넥터 확인\n'
-                             '· 모터 잠김: [운영 복구] 후 다시 [검사 시작]\n· 보호 플래그: STM32 리셋\n· CAN 작업 중: CAN [중지] 후 시작')
+        f, lay = card('모터', '1. [검사 시작]을 누르세요.\n2. CW 또는 CCW를 고르세요.\n3. 모두 ✓이면 [START]를 누르세요.\n멈출 때: [STOP] 또는 Esc 키\n\n'
+                             '✗가 있을 때\n· 위치 센서 감지: 손으로 살짝 옮기세요.\n· 모터 전원 꺼짐: 24V, 퓨즈, 커넥터를 확인하세요.\n'
+                             '· 모터 잠김: 모터 전원을 끄고 담당자를 부르세요.\n· 보호 동작: STM32를 리셋하세요.\n· CAN 작업 중: CAN [중지]를 누르세요.')
         top = QHBoxLayout()
         self.big_state = label('STOP')
         self.big_state.setStyleSheet(f'font-size:24pt; font-weight:bold; color:{MUTED};')
@@ -554,7 +559,7 @@ class App(QMainWindow):
         top.addWidget(self.big_current)
         lay.addLayout(top)
         fit = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)   # text never takes the graph's space
-        self.motor_reason = label('검사 시작 후 사용', wrap=True)
+        self.motor_reason = label('[검사 시작]을 누르면 쓸 수 있습니다', wrap=True)
         self.motor_reason.setStyleSheet('font-size:11pt; font-weight:bold;')
         self.motor_reason.setSizePolicy(fit)
         lay.addWidget(self.motor_reason)
@@ -562,7 +567,7 @@ class App(QMainWindow):
         self.motor_checks.setTextFormat(Qt.TextFormat.RichText)
         self.motor_checks.setSizePolicy(fit)
         lay.addWidget(self.motor_checks)
-        lay.addWidget(InfoLabel('모터 전류 (최근 30초)', '최근 30초 모터 전류 (mA)\n빨간 점선 = 자동 정지 기준 1250 mA\n시작 직후 1초는 기동 전류라 제외', 'muted'))
+        lay.addWidget(InfoLabel('모터 전류 (최근 30초)', '최근 30초 동안의 모터 전류(mA)입니다.\n빨간 점선: 자동 정지 기준 1250 mA\n시작 직후 1초는 기동 전류라서 판정하지 않습니다.', 'muted'))
         self.graph = CurrentGraph()
         lay.addWidget(self.graph, 1)          # graph takes all free space
         d = QHBoxLayout()
@@ -582,7 +587,7 @@ class App(QMainWindow):
         sr.addWidget(self.b_stop, 1)
         lay.addLayout(sr)
         self.motor_msg = label('', 'muted', wrap=True)
-        self.motor_msg.setToolTip('Pi 검사 서버가 보낸 원문 메시지')
+        self.motor_msg.setToolTip('담당자용: Pi가 보낸 원문')
         self.motor_msg.setSizePolicy(fit)
         lay.addWidget(self.motor_msg)
         self.prot_text = InfoLabel('🛡 자동 정지 조건', lambda: self._prot_tip(), 'muted')
@@ -590,8 +595,8 @@ class App(QMainWindow):
         cols.addWidget(f, 4)
 
         # CAN column
-        f, lay = card('CAN 급이기', 'Pi의 CAN 칩 MCP2515 (크리스탈 20 MHz, 회로도 Y3)\n검사 중 운영 프로그램(DSMCFeed)은 정지 상태')
-        f.setToolTip('Pi CAN 칩 MCP2515 · 크리스탈 20 MHz(회로도 Y3) — 바꿀 필요 없음')
+        f, lay = card('CAN 급이기', 'Pi의 CAN 칩(MCP2515)으로 급이기와 통신합니다.\n검사 중에는 운영 프로그램(DSMCFeed)이 멈춰 있습니다.')
+        f.setToolTip('Pi CAN 칩: MCP2515, 크리스탈 20 MHz (회로도 Y3)')
         form = QGridLayout()
         form.setHorizontalSpacing(6)
         form.setVerticalSpacing(6)
@@ -608,14 +613,14 @@ class App(QMainWindow):
         self.repeat = QLineEdit('1')
         self.duration = QLineEdit('10')
         self.can_tips = tips = {
-            '프리셋': '축사 종류별 CAN 설정 묶음. 고르면 속도·Sample이 자동으로 맞춰짐 (DSMC · 임신사 500k/80%, GATEWAY · 분만사 250k/60%). 수동이면 직접 선택. 검사 모드는 검사 탭이 정한 값을 씀',
-            '속도': 'CAN 통신 속도(초당 비트). 급이기와 같아야 통신됨. 500000 = 500 kbps',
-            'ID 시작': '[급이기 검색]에서 찾아볼 급이기 CAN ID 범위의 시작 (1~255)',
-            'Sample %': '한 비트 시간 중 0/1을 읽는 위치. 급이기 설정과 같아야 함 (프리셋이 맞춰줌)',
-            'ID 끝': '[급이기 검색]에서 찾아볼 급이기 CAN ID 범위의 끝',
-            '응답대기 ms': '급이기 하나에 물어본 뒤 답을 기다리는 최대 시간. 실제 급이기는 약 20 ms에 답함 → 100이면 충분 (응답 없는 ID가 많을수록 이 시간만큼 기다림)',
-            '반복': '같은 검색을 몇 번 돌릴지. 통신이 가끔 끊기는지 볼 때 늘림',
-            '관찰 시간 s': '[수신 관찰]을 몇 초 동안 할지',
+            '프리셋': '축사에 맞는 속도와 Sample을 한 번에 고릅니다.\n임신사(DSMC): 500 kbps / 80%\n분만사(GATEWAY): 250 kbps / 60%\n검사 모드에서는 위쪽 탭이 정한 값을 씁니다.',
+            '속도': 'CAN 통신 속도입니다. 급이기와 같아야 합니다.\n500000 = 500 kbps',
+            'ID 시작': '[급이기 검색]에서 찾을 첫 번째 ID입니다 (1~255).',
+            'Sample %': '한 비트 안에서 값을 읽는 위치입니다. 급이기와 같아야 합니다.\n프리셋을 고르면 자동으로 맞춰집니다.',
+            'ID 끝': '[급이기 검색]에서 찾을 마지막 ID입니다 (1~255).',
+            '응답대기 ms': '급이기의 답을 기다리는 최대 시간입니다. 100이면 충분합니다.\n(실제 급이기는 약 20 ms에 답합니다)',
+            '반복': '같은 검색을 몇 번 할지 정합니다. 통신이 가끔 끊기는지 볼 때 늘리세요.',
+            '관찰 시간 s': '[수신 관찰]을 몇 초 동안 할지 정합니다.',
         }
         for i, (text, w) in enumerate([('프리셋', self.preset), ('속도', self.baud), ('ID 시작', self.id_start), ('Sample %', self.sample),
                                        ('ID 끝', self.id_end), ('응답대기 ms', self.timeout), ('반복', self.repeat), ('관찰 시간 s', self.duration)]):
@@ -639,11 +644,11 @@ class App(QMainWindow):
         self.b_can_stop.clicked.connect(self.can_stop)
         self.b_can_clear = button('지우기')
         self.b_can_clear.clicked.connect(self.can_clear)
-        self.b_can_active.setToolTip('범위 안의 ID마다 F/W 버전을 물어봄 → 답하는 급이기와 버전 표시 (여러 ID를 동시에 물어봐서 255대도 약 2초)')
-        self.b_can_listen.setToolTip('아무것도 보내지 않고 듣기만 함(ACK도 안 보냄) → 정해진 시간 동안 어떤 ID가 버스에서 말하는지 확인. 운영 버스에 영향 없음')
-        self.b_can_loop.setToolTip('CAN 칩(MCP2515) 안에서 자기에게 보내고 받는 자가진단 → Pi↔칩 연결과 칩만 확인 (케이블·급이기는 확인 안 함)')
-        self.b_can_stop.setToolTip('진행 중인 CAN 작업 중지')
-        self.b_can_clear.setToolTip('결과 표 지우기')
+        self.b_can_active.setToolTip('범위 안의 급이기를 찾아 F/W 버전을 보여 줍니다. 255개 ID도 약 2초 걸립니다.')
+        self.b_can_listen.setToolTip('아무것도 보내지 않고 듣기만 합니다. 어떤 ID가 신호를 보내는지 봅니다.')
+        self.b_can_loop.setToolTip('CAN 칩을 스스로 점검합니다. 케이블과 급이기는 확인하지 않습니다.')
+        self.b_can_stop.setToolTip('진행 중인 CAN 작업을 멈춥니다.')
+        self.b_can_clear.setToolTip('결과 표를 지웁니다.')
         for b in (self.b_can_active, self.b_can_listen, self.b_can_loop, self.b_can_stop, self.b_can_clear):
             bt.addWidget(b, 1)
         can_btns = (self.b_can_active, self.b_can_listen, self.b_can_loop, self.b_can_stop, self.b_can_clear)
@@ -653,51 +658,51 @@ class App(QMainWindow):
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet('color:#dde2ea;')
         lay.addWidget(sep)
-        lay.addLayout(title_row('급이기 제어', '여러 대를 한 번에 보냅니다\n응답 없는 ID는 자동으로 건너뜀', f))
+        lay.addLayout(title_row('급이기 제어', '여러 대에 한 번에 보낼 수 있습니다.\n응답 없는 ID는 자동으로 건너뜁니다.', f))
         fr = QHBoxLayout()
         fr.addWidget(InfoLabel('급이기 ID', '급이기 ID\n한 대: 127\n여러 대: 1-30, 35 (최대 255대)', 'muted'))
         self.feeder_id = QLineEdit(core.load_settings().get('feeder_id', '1'))
         self.feeder_id.setPlaceholderText('예: 127  또는  1-30, 35')
-        self.feeder_id.setToolTip('한 대: 127 / 여러 대: 1-30, 35, 40 (최대 255대, 순서대로 하나씩 전송)')
+        self.feeder_id.setToolTip('한 대: 127\n여러 대: 1-30, 35 (최대 255대)')
         self.feeder_id.setMinimumWidth(130)
         fr.addWidget(self.feeder_id)
-        amt = InfoLabel('급이·토출량', '[수동급이]·[강제토출]에 보낼 양\n· 급이기 설정값: 각 급이기에 저장된 수동 급이량(0x29)을 읽어 그대로 보냄 (권장)\n· 직접 입력: 오른쪽 칸 값을 모든 급이기에 보냄', 'muted')
-        amt.setToolTip('[수동급이]·[강제토출]에 보낼 양')
+        amt = InfoLabel('급이·토출량', '[수동급이]와 [강제토출]에 보낼 양입니다.\n· 급이기 설정값(권장): 급이기마다 저장된 수동 급이량을 보냅니다.\n· 직접 입력: 오른쪽 칸의 값을 모든 급이기에 보냅니다.', 'muted')
+        amt.setToolTip('[수동급이]와 [강제토출]에 보낼 양')
         fr.addWidget(amt)
         self.value_src = QComboBox()
         self.value_src.addItems(['급이기 설정값', '직접 입력'])
         self.value_src.setMinimumWidth(124)
-        self.value_src.setToolTip('급이기 설정값: 각 급이기에 설정된 "수동 급이량"(0x29, 예 500)을 읽어 그대로 보냄\n직접 입력: 오른쪽 칸의 값을 모든 급이기에 보냄')
+        self.value_src.setToolTip('급이기 설정값: 급이기마다 저장된 수동 급이량을 보냅니다\n직접 입력: 오른쪽 칸의 값을 모든 급이기에 보냅니다')
         self.value_src.currentTextChanged.connect(lambda t: self.feeder_value.setEnabled(t == '직접 입력'))
         fr.addWidget(self.value_src)
         self.feeder_value = QLineEdit('1')
         self.feeder_value.setEnabled(False)
         self.feeder_value.setFixedWidth(60)
-        self.feeder_value.setToolTip(f'"직접 입력"일 때 [수동급이]·[강제토출]에 보낼 값 (1~{core.FEEDER_VALUE_MAX}). 단위는 급이기 FW 기준(수동 급이량과 같은 g 추정)')
+        self.feeder_value.setToolTip(f'[직접 입력]을 골랐을 때 보낼 값 (1~{core.FEEDER_VALUE_MAX})\n단위는 급이기 F/W 기준입니다 (g으로 추정)')
         fr.addWidget(self.feeder_value)
         fr.addStretch(1)
         lay.addLayout(fr)
         rr = QHBoxLayout()
         self.feeder_cfg = InfoLabel('등록 ID: —', None, 'muted')
         self.feeder_cfg.tip = lambda: self.feeder_cfg.toolTip() or '이 DSMC 운영 설정에 등록된 급이기 ID'
-        self.feeder_cfg.setToolTip('이 DSMC의 DSMCFeed 설정(/home/pi/dsmc.feed/config.js feeders)에 등록된 급이기 CAN ID')
+        self.feeder_cfg.setToolTip('이 DSMC 운영 설정에 등록된 급이기 ID')
         rr.addWidget(self.feeder_cfg, 1)
         self.b_use_cfg = button('등록 ID 넣기')
-        self.b_use_cfg.setToolTip('등록된 급이기 CAN ID 전체를 급이기 ID 칸에 넣기')
+        self.b_use_cfg.setToolTip('등록된 급이기 ID를 모두 ID 칸에 넣습니다')
         self.b_use_cfg.clicked.connect(self.use_registered_ids)
         rr.addWidget(self.b_use_cfg)
         self.b_use_ok = button('검색된 ID 넣기')
-        self.b_use_ok.setToolTip('방금 [급이기 검색]·[상태 읽기]에서 응답한 급이기 ID 전체를 넣기 → [절식]·[수동급이]를 누르면 한 번에 전송')
+        self.b_use_ok.setToolTip('방금 응답한 급이기 ID를 모두 ID 칸에 넣습니다')
         self.b_use_ok.clicked.connect(self.use_responded_ids)
         rr.addWidget(self.b_use_ok)
-        rr.addWidget(mini('[등록 ID 넣기] 이 DSMC에 등록된 급이기 ID 전체를 넣기\n[검색된 ID 넣기] 방금 응답한 급이기 ID 전체를 넣기 → [절식]·[수동급이]로 한 번에 전송'))
+        rr.addWidget(mini('[등록 ID 넣기] 이 DSMC에 등록된 급이기 ID를 모두 넣습니다.\n[검색된 ID 넣기] 방금 응답한 급이기 ID를 모두 넣습니다.'))
         lay.addLayout(rr)
         fb = QHBoxLayout()
         self.feeder_btns = {}
-        tips = {'fasting': '절식 토글: 누를 때마다 해제 ↔ 절식. 전/후 절식 상태(0x26)를 읽어 바뀌었는지 표시',
-                'feed': '수동급이 명령(0x01) + 값 전송 — 실제로 사료가 나옵니다',
-                'eject': '강제토출 명령(0x03) + 값 전송 — 급이기 모터가 실제로 돕니다',
-                'read': '절식 상태 · 섭취량 · 수동 급이량 · 에러 코드 · F/W 버전 읽기 (명령 없음)'}
+        tips = {'fasting': '누를 때마다 절식과 해제가 바뀝니다. 바뀐 상태를 읽어 보여 줍니다.',
+                'feed': '사료를 내보냅니다. 실제로 사료가 나옵니다.',
+                'eject': '강제로 토출합니다. 급이기 모터가 실제로 돕니다.',
+                'read': '절식 상태, 섭취량, 수동 급이량, 에러 코드, F/W 버전을 읽기만 합니다.'}
         for key, (text, _need) in core.FEEDER_CMDS.items():
             b = button(text, 'amber' if key in ('feed', 'eject') else ('blue' if key == 'read' else None))
             b.setToolTip(tips[key])
@@ -729,12 +734,12 @@ class App(QMainWindow):
         split = QHBoxLayout(results)
         split.setContentsMargins(0, 4, 0, 0)
         lbox, rbox = QVBoxLayout(), QVBoxLayout()
-        self.ok_title = InfoLabel('응답 0', '왼쪽 표: 응답한 급이기\nID · 등록(★ = 이 DSMC에 등록) · 절식 상태 · F/W · 결과\n자세한 CAN 프레임은 [로그]', 'muted')
+        self.ok_title = InfoLabel('응답 0', '응답한 급이기입니다.\n★: 이 DSMC에 등록된 ID\n자세한 내용은 [로그]에 있습니다.', 'muted')
         self.ok_title.setToolTip('응답한 급이기 (★ = 이 DSMC에 등록된 ID)')
-        self.fail_title = InfoLabel('실패 0', '오른쪽 표: 응답 없음·오류 ID\n★등록된 ID가 여기 있으면 점검 필요 (전원·배선·ID 설정)', 'muted')
-        self.fail_title.setToolTip('응답 없음·오류 ID. ★등록된 ID가 여기 있으면 점검 필요')
-        self.table = make_table(['ID', '등록', '절식', 'F/W', '결과'], (88, 40, 58, 66), '★ = 이 DSMC에 등록된 ID · 자세한 프레임은 [로그]')
-        self.fail_table = make_table(['ID', '등록', '사유'], (88, 40), '★등록된 ID가 위쪽 · 자세한 내용은 [로그]')
+        self.fail_title = InfoLabel('실패 0', '응답이 없거나 오류가 난 ID입니다.\n★(등록된 ID)가 여기 있으면 전원, 배선, ID 설정을 확인하세요.', 'muted')
+        self.fail_title.setToolTip('응답이 없거나 오류가 난 ID (★ = 등록된 ID)')
+        self.table = make_table(['ID', '등록', '절식', 'F/W', '결과'], (88, 40, 58, 66), '★ = 이 DSMC에 등록된 ID. 자세한 내용은 [로그]에 있습니다')
+        self.fail_table = make_table(['ID', '등록', '사유'], (88, 40), '★(등록된 ID)를 위에 보여 줍니다. 자세한 내용은 [로그]에 있습니다')
         lbox.addWidget(self.ok_title)
         lbox.addWidget(self.table, 1)
         rbox.addWidget(self.fail_title)
@@ -743,8 +748,8 @@ class App(QMainWindow):
         split.addLayout(rbox, 2)
         self.bus_log = QPlainTextEdit()
         self.bus_log.setReadOnly(True)
-        self.bus_log.setToolTip('[수신 관찰]: 보내지 않고 듣기만 함. 들린 ID만 표시, 끝나면 요약 한 줄 (안 들렸다고 고장은 아님)\n'
-                                '[루프백]: CAN 칩 자가진단. PASS = Pi ↔ CAN 칩 정상 (케이블·급이기는 확인 안 함)')
+        self.bus_log.setToolTip('[수신 관찰] 들린 ID만 보여 줍니다. 안 들렸다고 고장은 아닙니다.\n'
+                                '[루프백] PASS면 CAN 칩이 정상입니다. 케이블과 급이기는 확인하지 않습니다.')
         self.can_tabs = QTabWidget()
         self.can_tabs.addTab(results, '급이기 결과')
         self.can_tabs.addTab(self.bus_log, '수신 관찰 / 루프백')
@@ -778,9 +783,9 @@ class App(QMainWindow):
             b = button(p['tab'])
             b.setObjectName('tab')
             b.setCheckable(True)
-            b.setToolTip('검사 없이 Pi의 SD카드만 새 카드로 복제합니다' if key == 'clone' else
-                         f'{p["name"]} 검사 · CAN {core.CAN_PRESETS[p["preset"]][0] // 1000} kbps / {core.CAN_PRESETS[p["preset"]][1]}%'
-                         + (' · 7단계 (보드 · 센서 · 모터 · 급이기)' if key == 'dsmc' else ' · 급이기 보드 통신(브로드캐스트)만'))
+            b.setToolTip('검사하지 않고 Pi의 SD카드만 새 카드로 복제합니다' if key == 'clone' else
+                         f'{p["name"]} 검사\nCAN {core.CAN_PRESETS[p["preset"]][0] // 1000} kbps / {core.CAN_PRESETS[p["preset"]][1]}%'
+                         + ('\n보드, 센서, 모터, 급이기를 모두 검사합니다' if key == 'dsmc' else '\n급이기 보드의 통신만 검사합니다'))
             b.clicked.connect(lambda _c=False, k=key: self._easy_product(k))
             tb.addWidget(b)
             self.e_tabs[key] = b
@@ -808,7 +813,7 @@ class App(QMainWindow):
             lay.addWidget(lb)
             self.e_steps.append(lb)
         lay.addStretch(1)
-        self.e_keys = label('Esc = 모터 즉시 정지', 'muted')
+        self.e_keys = label('Esc 키: 모터 바로 정지', 'muted')
         lay.addWidget(self.e_keys)
         f.setFixedWidth(280)
         h.addWidget(f)
@@ -842,12 +847,13 @@ class App(QMainWindow):
         lay.addWidget(self.e_detail)
         self.e_feeders = label('', wrap=True)          # feeder step: table of found feeders (CAN ID · FW · 통신)
         self.e_feeders.setTextFormat(Qt.TextFormat.RichText)
+        self.e_feeders.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.e_feeders.setStyleSheet('background:#ffffff;')
         self.e_feeders_box = QScrollArea()               # ~30 feeders fit; more (up to 255) scroll
         self.e_feeders_box.setWidgetResizable(True)
         self.e_feeders_box.setFrameShape(QFrame.Shape.NoFrame)
-        self.e_feeders_box.setMaximumHeight(380)
         self.e_feeders_box.setWidget(self.e_feeders)
-        lay.addWidget(self.e_feeders_box)
+        lay.addWidget(self.e_feeders_box, 5)
         self.e_hint = label('', wrap=True)
         self.e_hint.setStyleSheet('background:#f3f6fb; border-radius:8px; padding:10px 14px; color:#3d4a5e; font-size:11.5pt;')
         lay.addWidget(self.e_hint)
@@ -881,6 +887,9 @@ class App(QMainWindow):
         nav = QHBoxLayout()                      # small, quiet: only for when something went wrong
         nav.setSpacing(8)
         nav.addWidget(label('문제가 있을 때', 'muted'))
+        self.e_first = button('처음으로')
+        self.e_first.setToolTip('운영 프로그램을 되돌리고 연결을 끊은 뒤\n1단계(Pi 연결)로 돌아갑니다')
+        self.e_first.clicked.connect(self._easy_new_pi)
         self.e_prev = button('◀ 이전 단계')
         self.e_prev.setToolTip('바로 앞 단계 화면으로 돌아갑니다')
         self.e_prev.clicked.connect(lambda: self.easy.prev())
@@ -888,13 +897,13 @@ class App(QMainWindow):
         self.e_retry.setToolTip('이 단계만 처음부터 다시 검사합니다')
         self.e_retry.clicked.connect(lambda: self.easy.retry())
         self.e_fail = button('불량 처리하고 넘기기')
-        self.e_fail.setToolTip('이 단계를 끝까지 못 할 때만: 남은 항목을 FAIL로 기록하고 다음 단계로')
+        self.e_fail.setToolTip('이 단계를 끝낼 수 없을 때만 누르세요\n남은 항목을 불량(FAIL)으로 기록하고 다음 단계로 갑니다')
         self.e_fail.clicked.connect(self._easy_fail)
         self.e_fail.setObjectName('warnline')
         self.e_next = button('다음 단계 ▶', 'blue')     # the big centre button does this now; kept hidden
         self.e_next.clicked.connect(lambda: self.easy.next())
         self.e_next.setVisible(False)
-        for b in (self.e_prev, self.e_retry):
+        for b in (self.e_first, self.e_prev, self.e_retry):
             b.setObjectName('quiet')
             nav.addWidget(b)
         nav.addStretch(1)
@@ -927,10 +936,10 @@ class App(QMainWindow):
         rb = QHBoxLayout()
         rb.setSpacing(8)
         self.e_save = button('결과 저장')
-        self.e_save.setToolTip('문서\\DSMC_검사결과\\DSMC_검사결과_날짜.csv 에 한 줄 추가 (엑셀로 열림) — 7단계에서만 누를 수 있습니다')
+        self.e_save.setToolTip('문서 폴더의 DSMC_검사결과에 저장합니다 (엑셀로 열림)\n마지막 단계에서 누를 수 있습니다')
         self.e_save.clicked.connect(lambda: self.easy.save())
         self.e_restart = button('이 장비 다시 검사')
-        self.e_restart.setToolTip('같은 장비(같은 Pi)를 1단계부터 다시 검사합니다 — 지금 결과는 지워집니다')
+        self.e_restart.setToolTip('연결은 그대로 두고 같은 장비를 다시 검사합니다\n화면의 결과는 지워집니다')
         self.e_restart.clicked.connect(self._easy_restart)
         for b in (self.e_save, self.e_restart):
             b.setObjectName('quiet')
@@ -950,14 +959,14 @@ class App(QMainWindow):
         core.save_settings(inspect=cfg)
         now = self.easy.set_cfg(cfg)
         off = [easy_flow.LABEL[k] for k, on in cfg['items'].items() if not on]
-        self.note('검사 설정 저장' + (f' (끈 항목: {", ".join(off)})' if off else '') + ('' if now else ' — 진행 중인 검사가 끝난 뒤(또는 [이 장비 다시 검사] 후) 적용'))
+        self.note('검사 설정 저장' + (f' (끈 항목: {", ".join(off)})' if off else '') + ('' if now else '. 지금 검사가 끝난 뒤부터 적용됩니다'))
 
     def _inspect_dialog(self, cfg):
         """Which checks the inspection does and the pass limits -> new settings, or None if cancelled."""
         dlg = QDialog(self)
-        dlg.setWindowTitle('검사 설정 — 검사 모드에서 할 항목과 판정 기준')
+        dlg.setWindowTitle('검사 설정')
         v = QVBoxLayout(dlg)
-        v.addWidget(label('체크한 항목만 검사합니다. 한 단계의 항목을 모두 끄면 그 단계는 건너뜁니다. (STM32 응답은 항상 검사)', 'muted', wrap=True))
+        v.addWidget(label('체크한 항목만 검사합니다. 한 단계의 항목을 모두 끄면 그 단계를 건너뜁니다.\nSTM32 응답은 항상 검사합니다.', 'muted', wrap=True))
         grid = QGridLayout()
         boxes, row = {}, 0
         for step_key, step_name in easy_flow.STEPS:
@@ -1001,7 +1010,7 @@ class App(QMainWindow):
                     if not lo <= raw[k] <= hi:
                         bad.append(f'{easy_flow.LIMITS[k][0]}: {lo:g} ~ {hi:g}')
                 except ValueError:
-                    bad.append(f'{easy_flow.LIMITS[k][0]}: 숫자가 아님')
+                    bad.append(f'{easy_flow.LIMITS[k][0]}: 숫자를 넣으세요')
             if strict and bad:
                 QMessageBox.warning(dlg, core.APP_NAME, '판정 기준을 확인하세요\n\n' + '\n'.join(bad))
                 return None
@@ -1015,7 +1024,7 @@ class App(QMainWindow):
                     easy_flow.save_cfg_file(c, path)
                     self.note('검사 설정 파일 저장: ' + path)
                 except OSError as e:
-                    QMessageBox.critical(dlg, core.APP_NAME, f'저장 실패\n\n{e}')
+                    QMessageBox.critical(dlg, core.APP_NAME, f'파일로 저장하지 못했습니다.\n\n{e}')
 
         def from_file():
             path, _ = QFileDialog.getOpenFileName(dlg, '검사 설정 파일 불러오기', '', 'JSON (*.json)')
@@ -1023,7 +1032,7 @@ class App(QMainWindow):
                 try:
                     fill(easy_flow.load_cfg_file(path))
                 except Exception as e:
-                    QMessageBox.critical(dlg, core.APP_NAME, f'불러오기 실패\n\n{e}')
+                    QMessageBox.critical(dlg, core.APP_NAME, f'파일을 불러오지 못했습니다.\n\n{e}')
 
         fr = QHBoxLayout()
         for text, fn in (('기본값으로', lambda: fill(easy_flow.make_cfg(None))), ('파일로 저장…', to_file), ('파일 불러오기…', from_file)):
@@ -1050,24 +1059,29 @@ class App(QMainWindow):
         return result.get('cfg')
 
     def _easy_fail(self):
-        if self.ask('이 단계의 남은 항목을 불량(FAIL)으로 기록하고 다음 단계로 넘어갑니다.\n\n계속할까요?'):
-            self.easy.fail_and_next()
+        k = self.easy.key()
+        if self.ask('남은 항목을 불량(FAIL)으로 기록하고 다음 단계로 넘어갑니다.\n\n계속할까요?') and self.easy.key() == k and self.easy.status[k] == 'running':
+            self.easy.fail_and_next()      # 창이 떠 있는 동안 검사가 끝났으면 그 결과를 그대로 둔다
 
     def _easy_product(self, key):
         if key == self.easy.product:
             self.e_tabs[key].setChecked(True)
             return
+        if self.next_flow or self.busy_svc:
+            QMessageBox.warning(self, core.APP_NAME, '진행 중인 작업이 있습니다.\n끝난 뒤 바꾸세요.')
+            self._easy_tabs_sync()
+            return
         if self.clone.get('running') and key != 'clone':
             QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중입니다.\n복제가 끝난 뒤 바꾸세요.')
             self._easy_tabs_sync()
             return
-        busy = self.easy.motor_active() or bool(self.can and self.can.get('running')) or self.can_starting
+        busy = self.easy.motor_active() or self._can_running()
         if busy or (self.easy.items and not self.easy.saved_path):
             if busy:
                 QMessageBox.warning(self, core.APP_NAME, '검사가 진행 중입니다.\n지금 단계가 끝난 뒤 바꾸세요.')
                 self._easy_tabs_sync()
                 return
-            if not self.ask(f'검사 대상을 [{easy_flow.PRODUCTS[key]["name"]}](으)로 바꿉니다.\n지금까지 결과(저장 안 됨)는 지워집니다.\n\n계속할까요?'):
+            if not self.ask(f'검사 대상을 [{easy_flow.PRODUCTS[key]["name"]}](으)로 바꿉니다.\n저장하지 않은 지금 결과는 지워집니다.\n\n계속할까요?'):
                 self._easy_tabs_sync()
                 return
         self.easy.set_product(key)
@@ -1078,18 +1092,19 @@ class App(QMainWindow):
     def _easy_tabs_sync(self):
         for k, b in self.e_tabs.items():
             b.setChecked(k == self.easy.product)
-        txt = f'CAN {self.easy.bus_text()}  ·  ' + ('보드 · 센서 · 모터 · 급이기 7단계' if not self.easy.feed_only() else '급이기 보드 통신 검사 (브로드캐스트)')
+        txt = f'CAN {self.easy.bus_text()}  ·  ' + ('보드, 센서, 모터, 급이기 검사' if not self.easy.feed_only() else '급이기 보드 통신 검사')
         if self.easy.clone_only():
-            txt = '검사 없이 SD카드만 복제'
+            txt = '검사하지 않고 SD카드만 복제'
         if self.e_bus.text() != txt:
             self.e_bus.setText(txt)
 
     def _easy_restart(self):
+        if self.easy.motor_active():           # 묻는 창이 떠 있는 동안에도 모터가 돌면 안 된다
+            self.motor_stop()
+            self.easy.abort('중단됨 (다시 검사)')
         if self.easy.items:
-            msg = '이 장비를 1단계부터 다시 검사합니다. 지금까지 결과는 지워집니다.'
-            if self.easy.overall() != 'RUN' and not self.easy.saved_path:
-                msg += '\n(결과를 아직 저장하지 않았습니다)'
-            if not self.ask(msg + '\n계속할까요?'):
+            msg = '연결은 그대로 두고 이 장비를 다시 검사합니다.\n' + ('화면의 결과는 지워집니다.' if self.easy.saved_path else '저장하지 않은 지금 결과는 지워집니다.')
+            if not self.ask(msg + '\n\n계속할까요?'):
                 return
         self.easy.reset()
 
@@ -1098,26 +1113,47 @@ class App(QMainWindow):
         if self.busy_svc or self.next_flow or getattr(self, 'searching', False):
             return
         if self.clone.get('running'):
-            QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중입니다.\n복제가 끝난 뒤(또는 [복제 중지] 후) 다시 누르세요.')
+            QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중입니다.\n복제가 끝난 뒤 다시 누르세요.')
+            return
+        if self.easy.motor_active():           # 묻는 창이 떠 있는 동안에도 모터가 돌면 안 된다
+            self.motor_stop()
+            self.easy.abort('중단됨 (처음으로)')
+        cut = bool(self.svc.get('session') and self.svc_error.lstrip('!') and not self.live(need_stm=False))      # Pi가 꺼졌거나 이미 바꿔 끼움: 복구할 상대가 없다
+        if cut and not self.ask('이 Pi와 연결이 끊겨 운영 복구를 할 수 없습니다.\n아직 켜져 있으면 운영 프로그램이 멈춘 채로 남습니다.\n\n복구하지 않고 처음(Pi 연결)으로 갈까요?', warn=True):
             return
         if self.easy.overall() == 'RUN' and self.easy.items and self.easy.idx < len(self.easy.steps) - 1:
-            if not self.ask('이 장비 검사가 아직 끝나지 않았습니다.\n\n지금까지 결과만 저장하고 다음 장비로 넘어갈까요?'):
+            if not self.ask('이 장비 검사가 아직 끝나지 않았습니다.\n\n지금까지 결과만 저장하고 처음(Pi 연결)으로 갈까요?'):
                 return
-        if self.easy.motor_active():
-            self.motor_stop()
-            self.easy.abort('중단됨 (다음 장비)')
         if self.can and self.can.get('running'):
             self.can_stop()
-        self.next_flow = 'restore' if self.svc.get('session') else 'save'
+        self.next_flow = 'wait' if self.svc.get('session') and not cut else 'save'
         self.next_flow_t = time.monotonic()
-        if self.next_flow == 'restore':
-            self.note('다음 장비: 운영 복구부터')
-            self.svc_q.put('restore')
+        self._next_flow_tick()
+
+    def _link_lost(self, why, tell):
+        """검사 모드에서 Pi가 꺼지거나 바뀜: 남은 옛 연결로 [검사 시작]을 보여 주지 않고 1단계(Pi 연결)로 간다."""
+        if self.stack.currentIndex() != 0 or self.next_flow or self.busy_svc or self.clone.get('running'):
+            return False
+        self.motor_stop()
+        self.easy.abort('중단됨 (연결 끊김)')
+        unrestored = self.svc.get('session')
+        self.next_flow = 'save'
+        self.note(f'처음(Pi 연결)으로 돌아감: {why}')
+        if tell or self.easy.items:
+            QMessageBox.warning(self, core.APP_NAME, f'{why}\n\n처음(Pi 연결)으로 돌아갑니다.\n지금까지 결과는 저장합니다.' + ('\n\n⚠ 운영 복구를 하지 못했습니다. 방금 장비가 아직 켜져 있으면 운영 프로그램이 멈춰 있으니 담당자를 부르세요.' if unrestored else ''))
+        return True
 
     def _next_flow_tick(self):
         """Drives [다음 장비 ▶] from the UI timer."""
         f = self.next_flow
         if not f:
+            return
+        if f == 'wait':                    # 모터와 CAN이 멈춘 뒤에 복구를 요청한다 (도는 중이면 Pi가 거절)
+            if (self._motor_busy() or self._can_running()) and time.monotonic() - self.next_flow_t < 6:
+                return
+            self.next_flow, self.next_flow_t = 'restore', time.monotonic()
+            self.note('다음 장비: 운영 복구부터')
+            self._svc_put('restore')
             return
         if f == 'restore':
             if self.busy_svc:
@@ -1125,7 +1161,7 @@ class App(QMainWindow):
             if self.svc.get('session'):
                 if time.monotonic() - self.next_flow_t > 3 and self.svc_error:
                     self.next_flow = None
-                    QMessageBox.warning(self, core.APP_NAME, f'운영 복구에 실패해서 다음 장비로 넘어가지 않았습니다.\n\n{self.svc_error.lstrip("!")}\n\n[다음 장비 검사 ▶]를 다시 누르거나 담당자를 부르세요.')
+                    QMessageBox.warning(self, core.APP_NAME, f'운영 복구를 하지 못해 처음(Pi 연결)으로 가지 않았습니다.\n\n{core.error_detail(self.svc_error.lstrip("!"))}\n\n같은 버튼을 다시 누르세요. 계속 안 되면 담당자를 부르세요.')
                 return
             f = self.next_flow = 'save'
         if f == 'save':
@@ -1143,6 +1179,7 @@ class App(QMainWindow):
             self.svc = {}
             self.svc_error = ''
             self.install_err = ''
+            self.bench_err = ''
             self.clone = {}
             self.clone_easy = self.clone_lost = False
             self.can = {}
@@ -1152,7 +1189,7 @@ class App(QMainWindow):
             self.next_flow = None          # the operator swaps board + Pi, then presses [장비 찾기 · 연결]
         elif f == 'connect' and self.svc and not self.busy_svc:
             self.next_flow = None
-            if self.svc.get('service_revision') != core.REVISION and not self.svc.get('session') and self.saved_pw:
+            if self.svc.get('service_revision') not in (None, core.REVISION) and not self.svc.get('session') and self.saved_pw:
                 self.note('다음 장비: 검사 서버 설치 (기억한 비밀번호)')
                 self.install(auto=True)
 
@@ -1162,6 +1199,8 @@ class App(QMainWindow):
             self.motor_stop()
             self.easy.abort('중단됨 (개발자 모드로 전환)')
             self.easy.pending_actions = []
+        elif easy and (self.run_id or self._motor_busy()):   # 검사 모드에는 [STOP]이 없으므로 멈추고 넘어간다
+            self.motor_stop()
         self.stack.setCurrentIndex(0 if easy else 1)
         self.b_mode.setText('개발자 모드' if easy else '검사 모드')
         for w in self.dev_head:                   # board / IP / 연결 / 설치 / SD 복제 / settings: developer mode only
@@ -1177,9 +1216,31 @@ class App(QMainWindow):
                     installing=self.busy_svc == 'install',
                     session=bool(s.get('session')), live=live, state=st, dec=core.decode_state(st) if st else None, can=self.can or {},
                     clone=self.clone, clone_lost=self.clone_lost,
-                    can_running=bool(self.can and self.can.get('running')) or self.can_starting, ip=self.ip.text().strip(),
+                    can_running=bool(self.can and self.can.get('running')) or self.can_starting, can_error=self.can_err, bench=self.live(need_stm=False), motor_error=self.start_err,
+                    pi_error=self._pi_error(), bench_error=self.bench_err, ip=self.ip.text().strip(),
                     registered=self.registered_ids(), hostname=s.get('hostname', ''), autosave=self.e_autosave.isChecked(),
                     busy=bool(self.busy_svc or self.connecting or getattr(self, 'searching', False)), searching=bool(getattr(self, 'searching', False)))
+
+    def _pi_error(self):
+        """Pi가 버전 대신 오류로 답했을 때의 오류. 버전을 모를 뿐 새 Pi나 예전 버전이라는 뜻은 아니다."""
+        s = self.svc or {}
+        return str(s.get('error') or '알 수 없는 오류') if s and not s.get('ok') and s.get('service_revision') is None else ''
+
+    def _motor_busy(self):
+        return self.live(need_stm=False) and bool((self.state.get('motor') or {}).get('busy'))
+
+    def _can_running(self):
+        """검사 서버와 끊긴 뒤 남은 옛 상태는 '진행 중'으로 보지 않는다."""
+        return self.can_starting or (self.live(need_stm=False) and bool((self.can or {}).get('running')))
+
+    def _svc_put(self, action):
+        """검사 시작 / 운영 복구 / 설치를 하나만 보낸다. 상태 확인이 도는 사이 두 번 눌러도 한 번만 간다."""
+        if self.busy_svc:
+            return
+        self.busy_since = time.monotonic()
+        self.progress_text = ''
+        self.busy_svc = (action[0] if isinstance(action, tuple) else action).split('-')[0]
+        self.svc_q.put(action)
 
     def _install_needed(self):
         """Pi reached but our inspection server is not (properly) on it:
@@ -1187,10 +1248,10 @@ class App(QMainWindow):
         if not self.ssh or self.connecting:
             return False
         err = self.svc_error.lstrip('!')
-        if err and ('서비스 키' in err or self.install_err):
+        if err and ('서비스 키' in err or '검사 프로그램이 없거나' in err or self.install_err):
             return True
         s = self.svc or {}
-        return bool(s) and s.get('service_revision') != core.REVISION and not s.get('session')
+        return bool(s) and (s.get('service_revision') != core.REVISION or bool(self.bench_err)) and not s.get('session')
 
     def _easy_do(self, action, ctx):
         if action == 'connect':
@@ -1202,9 +1263,9 @@ class App(QMainWindow):
         elif action == 'enter':
             self.enter()
         elif action == 'can_loopback':
-            self.can_start('loopback')
+            self.can_start('loopback', bus=self.easy.bus())
         elif action in ('motor_cw', 'motor_ccw'):
-            self.pick(action[6:])
+            self.direction = action[6:]           # pick()은 구동 중이면 무시하므로 방향을 바로 정한다
             self.motor_start()
         elif action == 'motor_stop':
             self.motor_stop()
@@ -1245,6 +1306,8 @@ class App(QMainWindow):
                 self.easy.saved_path = easy_flow.save_csv(self.easy.record(ctx), folder, easy_flow.PRODUCTS[self.easy.product]['file'])
                 core.seq_commit(self.easy.seq, key=skey)
                 self.note(f'검사 결과 저장 (순번 {self.easy.seq}): ' + self.easy.saved_path)
+            except PermissionError as e:
+                QMessageBox.critical(self, core.APP_NAME, f'결과를 저장하지 못했습니다.\n\n엑셀에서 결과 파일을 열어 두었으면 닫고 [결과 저장]을 누르세요.\n\n담당자용 원문: {e}')
             except Exception as e:
                 QMessageBox.critical(self, core.APP_NAME, f'결과를 저장하지 못했습니다.\n\n{e}')
 
@@ -1298,6 +1361,10 @@ class App(QMainWindow):
         if self.e_feeders.text() != cards:
             self.e_feeders.setText(cards)
         self.e_feeders_box.setVisible(bool(cards))
+        n = len(v.get('feeders') or [])
+        want = min(380, 64 + 24 * (n if n <= 8 else -(-n // 3)))      # 줄 수만큼 자리를 준다 (feeder_cards_html과 같은 배치)
+        self.e_feeders_box.setMinimumHeight(min(150, want))
+        self.e_feeders_box.setMaximumHeight(want)
         self.e_hint.setVisible(bool(v['hint']))
         styles = {'pass': f'background:{GREEN}; color:#ffffff;', 'fail': f'background:{RED}; color:#ffffff;',
                   'now': f'background:#ffffff; color:{BLUE}; border:3px solid {BLUE};', 'todo': 'background:#eef1f5; color:#9aa5b5;'}
@@ -1321,11 +1388,15 @@ class App(QMainWindow):
         for b in (self.e_fast_on, self.e_fast_off):
             b.setVisible(fast is not None)
             b.setEnabled(bool(fast) and not self.can_starting and not (self.can or {}).get('running'))
-        self.e_prev.setEnabled(v['prev_on'])
+        idle = not self.next_flow and not self.busy_svc      # 복구나 저장 중에 단계를 바꾸면 결과가 두 번 저장된다
+        self.e_prev.setEnabled(v['prev_on'] and idle)
         self.e_next.setEnabled(v['next_on'])
         self.e_next.setVisible(False)
         self.e_fail.setVisible(v['fail_on'])
-        self.e_retry.setEnabled(v['current'] >= 2)
+        self.e_retry.setEnabled(v['current'] >= 2 and idle)
+        self.e_fail.setEnabled(idle)
+        self.e_restart.setEnabled(idle)
+        self.e_first.setEnabled(idle and bool(self.ssh))
         inf = v['info']
         skey = self._seq_key()
         seq = self.easy.seq or core.seq_next(key=skey)
@@ -1349,7 +1420,7 @@ class App(QMainWindow):
             self.e_items.setText(html)
         p_, f_ = v['counts']
         ov = v['overall']
-        total = {'PASS': f'✓ 합격  ·  PASS {p_}', 'FAIL': f'✗ 불합격  ·  FAIL {f_}  /  PASS {p_}', 'RUN': f'검사 중  ·  PASS {p_}  /  FAIL {f_}'}[ov]
+        total = {'PASS': f'✓ 합격 (정상 {p_})', 'FAIL': f'✗ 불합격 (불량 {f_}, 정상 {p_})', 'RUN': f'검사 중 (정상 {p_}, 불량 {f_})'}[ov]
         if self.e_total.text() != total:
             self.e_total.setText(total)
         bg, fg = {'PASS': ('#dff5e7', '#13803f'), 'FAIL': ('#fde2e2', '#c62828'), 'RUN': ('#e8efff', '#2563eb')}[ov]
@@ -1390,7 +1461,7 @@ class App(QMainWindow):
                     QMessageBox.warning(self, core.APP_NAME, f'업데이트를 확인하지 못했습니다.\n\n{err}')
             elif updater.is_newer(info['version'], core.APP_VERSION):
                 self.upd.update(state='found', info=info)
-                self.note(f'새 버전 {info["version"]} 있음 (지금 {core.APP_VERSION}) — [⬆ 새 버전] 버튼')
+                self.note(f'새 버전 {info["version"]}이 있습니다 (지금 {core.APP_VERSION})')
                 if not auto or self._update_blocked() is None:
                     self._upd_button()
                     self.update_click()
@@ -1398,20 +1469,20 @@ class App(QMainWindow):
                 self.upd.update(state='none', info=info)
                 self.note(f'최신 버전입니다 ({core.APP_VERSION}, GitHub {info["version"]})')
                 if not auto:
-                    QMessageBox.information(self, core.APP_NAME, f'최신 버전입니다.\n지금 {core.APP_VERSION} · GitHub 최신 {info["version"]}')
+                    QMessageBox.information(self, core.APP_NAME, f'최신 버전을 쓰고 있습니다 ({core.APP_VERSION}).')
             self._upd_button()
         self.background(updater.check_latest, cfg, done=done)
 
     def _update_blocked(self):
         """Reason why the program must not restart now, or None."""
         if (self.svc or {}).get('session'):
-            return '검사 중입니다 (Pi 운영 프로그램 정지 상태).\n이 장비를 끝낸 뒤 — 7단계 [다음 장비 검사 ▶] 후 — 업데이트하세요.'
+            return '검사 중입니다.\n[운영 복구]를 하거나 마지막 화면의 버튼으로 검사를 끝낸 뒤 업데이트하세요.'
         if self.busy_svc or self.next_flow or self.connecting or getattr(self, 'searching', False):
-            return '연결 · 설치 · 복구 작업 중입니다. 끝난 뒤 다시 누르세요.'
+            return '연결, 설치, 복구 중 하나가 진행 중입니다.\n끝난 뒤 다시 누르세요.'
         if self.clone.get('running'):
-            return 'SD 복제 중입니다. 복제가 끝난 뒤 다시 누르세요.'
-        if (self.state or {}).get('motor', {}).get('busy'):
-            return '모터가 돌고 있습니다.'
+            return 'SD 복제 중입니다.\n복제가 끝난 뒤 다시 누르세요.'
+        if self._motor_busy():
+            return '모터가 돌고 있습니다.\n[STOP]으로 멈춘 뒤 다시 누르세요.'
         return None
 
     def update_click(self):
@@ -1428,12 +1499,12 @@ class App(QMainWindow):
             return
         exe = updater.exe_path()
         if exe is None:
-            QMessageBox.information(self, core.APP_NAME, f'새 버전 {info["version"]}이 있습니다.\n지금은 소스(RUN.cmd)로 실행 중이라 자동으로 바꾸지 않습니다. 새 소스를 받아 주세요.')
+            QMessageBox.information(self, core.APP_NAME, f'새 버전 {info["version"]}이 있습니다.\n지금은 소스(RUN.cmd)로 실행 중이라 자동으로 바꾸지 않습니다.\n새 소스를 직접 받으세요.')
             return
         notes = info.get('notes') or ''
         if not self.ask(f'새 버전 {info["version"]}이 있습니다 (지금 {core.APP_VERSION}).\n\n'
                         + (f'변경 내용:\n{notes[:600]}\n\n' if notes else '')
-                        + '지금 받아서 설치할까요? 약 1분 뒤 프로그램이 다시 켜집니다.'):
+                        + '지금 설치할까요? 약 1분 뒤 프로그램이 다시 켜집니다.'):
             return
         dest = exe.parent / updater.UPDATE_NAME
         self.upd.update(state='downloading', pct=0)
@@ -1453,7 +1524,7 @@ class App(QMainWindow):
             if why:                                       # something started while downloading: keep the file, try again later
                 self.upd['state'] = 'found'
                 self._upd_button()
-                QMessageBox.warning(self, core.APP_NAME, '받기는 끝났지만 지금은 다시 켤 수 없습니다.\n\n' + why)
+                QMessageBox.warning(self, core.APP_NAME, '새 버전을 받았지만 지금은 설치할 수 없습니다.\n\n' + why)
                 return
             try:
                 updater.start_finish(path, exe)
@@ -1462,7 +1533,7 @@ class App(QMainWindow):
                 self._upd_button()
                 QMessageBox.warning(self, core.APP_NAME, f'새 버전을 실행하지 못했습니다.\n\n{e}')
                 return
-            self.note(f'새 버전 {info["version"]} 설치 — 프로그램을 다시 켭니다')
+            self.note(f'새 버전 {info["version"]}을 설치하고 프로그램을 다시 켭니다')
             self.upd['state'] = 'restarting'
             self._exit_later()
             self.close()
@@ -1479,14 +1550,14 @@ class App(QMainWindow):
         if self.upd['state'] in ('checking', 'downloading', 'restarting'):
             return
         cfg = updater.load_config(core.load_settings())
-        repo, ok = QInputDialog.getText(self, core.APP_NAME, '업데이트 GitHub 저장소\n예: m3sen/dsmc-product-tool  또는  https://github.회사.com/m3sen/dsmc-product-tool'
-                                        + (f'\n(지금: {cfg["repo"]} — {cfg["source"]})' if cfg['repo'] else ''), QLineEdit.EchoMode.Normal, cfg['repo'])
+        repo, ok = QInputDialog.getText(self, core.APP_NAME, '업데이트를 받을 GitHub 저장소를 넣으세요.\n예: owner/repo'
+                                        + (f'\n지금: {cfg["repo"]} ({cfg["source"]})' if cfg['repo'] else ''), QLineEdit.EchoMode.Normal, cfg['repo'])
         if not ok:
             return
         if repo.strip() and not updater.parse_repo(repo)[1]:
-            QMessageBox.warning(self, core.APP_NAME, '저장소 형식이 맞지 않습니다.\n예) owner/repo  또는  https://주소/owner/repo')
+            QMessageBox.warning(self, core.APP_NAME, '저장소 주소가 올바르지 않습니다.\n예: owner/repo 또는 https://주소/owner/repo')
             return
-        tok, ok = QInputDialog.getText(self, core.APP_NAME, '읽기 전용 토큰 (공개 저장소면 비워 두기)\n비워 두고 [OK] = 지금 토큰 유지', QLineEdit.EchoMode.Password)
+        tok, ok = QInputDialog.getText(self, core.APP_NAME, '읽기 전용 토큰을 넣으세요.\n공개 저장소이거나 바꾸지 않으려면 비워 두고 [확인]을 누르세요.', QLineEdit.EchoMode.Password)
         if not ok:
             return
         kw = dict(update_repo=repo.strip())
@@ -1528,27 +1599,28 @@ class App(QMainWindow):
                 self.next_flow = None
             if err:
                 self.note(f'IP 검색 오류: {err}')
+                self.conn_text.setText('Pi를 찾지 못함')
+                QMessageBox.warning(self, core.APP_NAME, f'Pi를 찾는 중 오류가 났습니다. 다시 눌러 주세요.\n\n담당자용 원문: {err}')
                 return
             pis = [d for d in (res or []) if d.get('pi')]
             if auto and len(pis) == 1:            # production line: exactly one Pi found -> connect right away
                 self.ip.setText(pis[0]['host'])
                 self.note(f'다음 장비: {pis[0]["host"]} 자동 연결')
-                self.next_flow = 'connect'
-                self.connect_pi()
+                self.next_flow = 'connect' if self.connect_pi() else None
                 return
             if not res:
                 self.conn_text.setText('Pi를 찾지 못함')
                 QMessageBox.information(self, core.APP_NAME, 'Pi를 찾지 못했습니다.\n\n'
-                                        '· Pi 전원·랜선 확인 후 다시 검색\n'
-                                        '· 1:1 직결이면 PC 랜카드 "자동으로 IP 받기" → 1~2분 뒤 다시 검색\n'
-                                        '· 그래도 안 되면 Pi에서 hostname -I 로 IP 확인')
+                                        '1. Pi 전원과 LAN 선을 확인하세요.\n'
+                                        '2. 전원을 켠 지 1~2분 지난 뒤 다시 찾으세요.\n'
+                                        '3. 계속 안 되면 담당자를 부르세요.\n\n'
+                                        '담당자: PC와 Pi를 LAN 선으로 직접 연결했으면 선을 뺐다 꽂고 1분 안에 다시 찾으세요. PC 랜카드는 IPv6를 켜고 "자동으로 IP 받기"로 두세요. Pi의 IP는 Pi에서 hostname -I 로 볼 수 있습니다.')
                 return
             items = [core.describe_candidate(d) for d in res]
-            item, ok = QInputDialog.getItem(self, core.APP_NAME, f'찾은 장비 {len(res)}대 — 접속할 장비를 고르세요', items, 0, False)
+            item, ok = QInputDialog.getItem(self, core.APP_NAME, f'장비 {len(res)}대를 찾았습니다. 연결할 장비를 고르세요.', items, 0, False)
             if ok and item:
                 self.ip.setText(res[items.index(item)]['host'])
-                self.next_flow = 'connect' if auto else None
-                self.connect_pi()
+                self.next_flow = 'connect' if self.connect_pi() and auto else None
         self.busy_since = time.monotonic()
         self.background(core.discover, lambda pct, msg: self.post('conn', f'IP 검색 {pct}% · {msg}'), done=done)
 
@@ -1585,7 +1657,7 @@ class App(QMainWindow):
     def live(self, need_stm=True):
         """Bench server answering (and, unless need_stm=False, the STM32 behind it). DEEPFEED tabs only need the CAN side."""
         fresh = self.bench is not None and self.state is not None and time.monotonic() - self.state_t < 2.0
-        return fresh and (bool(self.state.get('ok')) or not need_stm)
+        return fresh and (not need_stm or (bool(self.state.get('ok')) and float(self.state.get('age') or 0) < 3))    # 3초 넘게 안 바뀐 값은 실시간이 아니다
 
     def _style(self, w, css):
         if self._styles.get(id(w)) != css:      # avoid re-applying identical style sheets 5x per second
@@ -1603,7 +1675,7 @@ class App(QMainWindow):
         try:
             return core.check_ip(self.ip.text())
         except ValueError:
-            QMessageBox.critical(self, core.APP_NAME, 'IP 주소 형식을 확인하세요.')
+            QMessageBox.critical(self, core.APP_NAME, 'IP 주소가 올바르지 않습니다.\n예: 192.168.0.82')
             return None
 
     def connect_pi(self):
@@ -1612,11 +1684,29 @@ class App(QMainWindow):
         host = self._host()
         if not host:
             return
+        if self.run_id or self._motor_busy() or self.easy.motor_active():     # 묻기 전에 먼저 멈춘다
+            self.motor_stop()
+            self.easy.abort('중단됨 (다시 연결)')
+        other = bool(self.ssh and self.ssh.host != host)
+        if other:                              # 다른 장비로 바꾸면 잃는 것을 먼저 알린다
+            lose = (['지금 장비의 운영 프로그램이 멈춘 채로 남습니다. 먼저 [운영 복구]를 하세요.'] if self.svc.get('session') else []) + \
+                   (['저장하지 않은 지금 결과는 지워집니다.'] if self.easy.items and not self.easy.saved_path else [])
+            if lose and not self.ask('다른 장비에 연결합니다.\n\n' + '\n'.join('· ' + x for x in lose) + '\n\n그래도 연결할까요?', warn=True):
+                return
+            self.easy.reset()
+            self.clone = {}
+            self.clone_easy = self.clone_lost = False
         core.save_settings(ip=host)
-        if self.ssh:
-            self.ssh.close()
+        self.can = None
+        self.can_err = ''
+        old = self.ssh
+        if old:
+            old.close()
         self.ssh = core.Ssh(host, self.ask_trust)
+        if old and not other:                  # 키를 거절하는 Pi: 같은 장비에 다시 연결할 때 재설치를 시키지 않는다
+            self.ssh.password = old.password
         self.bench = None
+        self.bench_err = ''
         self.state = None
         self.svc = {}
         self.svc_error = ''
@@ -1625,6 +1715,7 @@ class App(QMainWindow):
         self.connecting = True
         self.busy_since = time.monotonic()
         self.svc_q.put('status')
+        return True
 
     def install(self, auto=False):
         if self.busy_svc:
@@ -1643,18 +1734,18 @@ class App(QMainWindow):
         else:
             pw, ok = QInputDialog.getText(self, core.APP_NAME,
                                           f'Pi({host})에 검사 프로그램을 설치합니다.\n\n'
-                                          'Pi 비밀번호 (사용자 pi)를 입력하세요.\n파일에는 저장하지 않습니다.',
+                                          'Pi 비밀번호(사용자 pi)를 입력하세요.',
                                           QLineEdit.EchoMode.Password)
             if not ok or not pw:
                 return
-            if not self.saved_pw and self.ask('이 비밀번호를 프로그램을 끌 때까지 기억할까요?\n\n파일에는 저장하지 않습니다. 다음 장비의 새 Pi에 설치가 필요하면 자동으로 사용합니다.'):
+            if not self.saved_pw and self.ask('이 비밀번호를 기억할까요?\n\n프로그램을 끌 때까지만 기억하고, 파일에는 저장하지 않습니다.'):
                 self.saved_pw = pw
         core.save_settings(ip=host)
         if not self.ssh or self.ssh.host != host:
             if self.ssh:
                 self.ssh.close()
             self.ssh = core.Ssh(host, self.ask_trust)
-        self.svc_q.put(('install', pw))
+        self._svc_put(('install', pw))
 
     def chosen_board(self):
         t = self.board.currentText()
@@ -1664,28 +1755,28 @@ class App(QMainWindow):
         b = self.chosen_board()
         det = self.svc.get('detected_board')
         if b is None and not det:
-            QMessageBox.warning(self, core.APP_NAME, '보드 버전을 자동으로 알아내지 못했습니다.\n개발자 모드 위쪽 [보드]에서 1.3 / 1.8을 직접 고르세요.')
+            QMessageBox.warning(self, core.APP_NAME, '보드 버전을 알아내지 못했습니다.\n담당자를 부르세요.\n\n담당자: 개발자 모드 위쪽 [보드]에서 1.3 또는 1.8을 고르세요.')
             return
-        if b and det and b != det and not self.ask(f'고른 보드({b})가 Pi 설정({det})과 다릅니다.\n잘못 고르면 통신이 안 되거나 모터가 잠깁니다.\n\n{b}(으)로 진행할까요?', warn=True):
+        if b and det and b != det and not self.ask(f'고른 보드는 {b}인데 Pi 설정은 {det}입니다.\n잘못 고르면 통신이 안 되거나 모터가 잠깁니다.\n\n{b}(으)로 진행할까요?', warn=True):
             return
         if not self.safety_ok:
-            if not self.ask('운영 프로그램을 멈추고 검사 상태로 전환합니다.\n\n'
-                            '· 모터 주변 끼임 위험 없음\n· 비상정지(전원 차단) 준비\n· 돌던 모터는 자동 STOP\n\n진행할까요?', warn=True):
+            if not self.ask('운영 프로그램을 멈추고 검사를 시작합니다. 돌던 모터는 자동으로 멈춥니다.\n\n'
+                            '시작하기 전에 확인하세요.\n· 모터 주변에 손이나 물건이 없습니다.\n· 모터 전원을 바로 끌 수 있습니다.\n\n시작할까요?', warn=True):
                 return
             self.safety_ok = True
-        self.svc_q.put('enter' if b is None else 'enter-' + b)
+        self._svc_put('enter' if b is None else 'enter-' + b)
 
     def restore(self):
         if self.clone.get('running'):
             QMessageBox.warning(self, core.APP_NAME, 'SD 복제 중입니다.\n복제가 끝난 뒤 [운영 복구]를 누르세요.')
             return
-        if self.state and self.state.get('motor', {}).get('busy'):
+        if self._motor_busy():
             QMessageBox.warning(self, core.APP_NAME, '모터가 돌고 있습니다.\n[STOP]으로 멈춘 뒤 [운영 복구]를 누르세요.')
             return
-        if self.can and self.can.get('running'):
+        if self._can_running():
             QMessageBox.warning(self, core.APP_NAME, 'CAN 작업 중입니다.\n[중지]를 누른 뒤 [운영 복구]를 누르세요.')
             return
-        self.svc_q.put('restore')
+        self._svc_put('restore')
 
     def _svc_worker(self):
         next_poll = 0.0
@@ -1694,10 +1785,14 @@ class App(QMainWindow):
                 item = self.svc_q.get(timeout=.25)
             except queue.Empty:
                 item = 'status' if self.ssh and self.busy_svc is None and time.monotonic() >= next_poll and not self.svc_error.startswith('!') else None
-            if not item or not self.ssh:
+            ssh = self.ssh
+            if not item:
                 continue
             action, arg = (item if isinstance(item, tuple) else (item, None))
-            ssh = self.ssh
+            if not ssh:                     # 보내기 전에 연결이 끊김: 버튼을 다시 켠다
+                if action != 'status' and not action.startswith('clone-'):
+                    self.busy_svc = None
+                continue
             if action.startswith('clone-'):          # SD clone: short calls, the copy itself runs on the Pi
                 try:
                     self.post('clone', ssh, action, ssh.service(action), None)
@@ -1706,21 +1801,23 @@ class App(QMainWindow):
                 continue
             base = action.split('-')[0]
             if base != 'status':
-                self.busy_since = time.monotonic()
-                self.progress_text = ''
-            self.busy_svc = base if base != 'status' else None
+                self.busy_svc = base
             try:
                 if action == 'install':
                     res = ssh.install(arg, lambda pct, msg: self.post('conn', f'설치 {pct}% · {msg}'))
                 else:
                     if base != 'status':
-                        self.post('note', {'enter': f'검사 시작 ({"자동 감지" if action == "enter" else "보드 " + action[6:]})…', 'restore': '운영 복구…'}[base])
+                        self.post('note', {'enter': f'검사 시작 중… (보드 {"자동 감지" if action == "enter" else action[6:]})', 'restore': '운영 복구 중…'}[base])
                     res = ssh.service(action)
+                bench = self.bench
+                if res.get('token') and (bench is None or bench.token != res['token'] or not self.live(need_stm=False)):
+                    res['bench_host'] = core.find_bench_host(ssh.host, ssh.peer, res.get('ipv4'))
                 self.post('svc', ssh, base, res, None)
             except Exception as e:
                 self.post('svc', ssh, base, None, e)
             finally:
-                self.busy_svc = None
+                if base != 'status':         # 상태 확인이 끝났다고 그사이 누른 작업 표시를 지우면 안 된다
+                    self.busy_svc = None
                 next_poll = time.monotonic() + SVC_POLL_S
 
     def _on_svc(self, ssh, action, res, err):
@@ -1730,50 +1827,66 @@ class App(QMainWindow):
         names = {'install': '설치', 'enter': '검사 시작', 'restore': '운영 복구'}
         if err is not None:
             fatal = isinstance(err, core.UserCancelled) or '서비스 키' in str(err) or '설치' in str(err) or '비밀번호' in str(err)
+            before = self.svc_error
+            self.svc_fails = self.svc_fails + 1 if action == 'status' else 0
             self.svc_error = ('!' if fatal else '') + str(err)
             self.conn_text.setText('설치 필요' if '설치' in str(err) else '연결 실패')
             if action != 'status' or str(err) != self.last_err:
                 self.note(f'{action}: {err}')
             self.last_err = str(err)
+            if action != 'status' or self.next_flow == 'connect':
+                self.next_flow = None          # 실패하면 자동 진행을 끝내고 버튼을 돌려준다
             if action == 'install':
                 self.install_err = str(err)
                 if '비밀번호' in str(err):
                     self.saved_pw = ''     # a wrong remembered password must not be reused: the next press asks again
             if action in names:
-                QMessageBox.critical(self, core.APP_NAME, f'{names[action]} 실패\n\n{err}'
+                QMessageBox.critical(self, core.APP_NAME, f'{names[action]} 실패\n\n{core.error_detail(err)}'
                                      + ('\n\n비밀번호를 확인하고 [설치 / 업데이트]를 다시 누르세요.' if action == 'install' and '비밀번호' in str(err) else ''))
+            elif action == 'status' and self.svc and not self.install_err and (fatal and not before.startswith('!') or self.svc_fails == 2 and not self.svc.get('session') and self.easy.idx > 0):
+                self._link_lost('Pi와 연결이 끊겼거나 다른 Pi로 바뀌었습니다.', bool(self.svc.get('session')))      # 검사 중(session)의 잠깐 끊김은 다시 붙기를 기다린다
             return
-        self.svc_error = ''
+        before, self.svc_error, self.svc_fails = self.svc_error, '', 0
         if action == 'install':
-            self.install_err = ''
-        self.svc = res or {}
+            self.install_err = self.bench_err = ''
+        old, self.svc = self.svc, res or {}
+        if not self.svc.get('ok') and 'session' not in self.svc:      # 상태를 못 읽었을 뿐 검사가 끝난 것은 아니다: STOP과 [운영 복구]를 남긴다
+            self.svc.update({k: old[k] for k in ('session', 'board', 'detected_board') if k in old})
+        if action == 'status' and before and old.get('session') and self.svc.get('ok') and not self.svc.get('session'):
+            if self._link_lost('Pi가 다시 켜졌거나 다른 Pi로 바뀌었습니다.', True):
+                return
         rev = self.svc.get('service_revision')
-        self.conn_text.setText(f'{ssh.host} 연결됨' + ('' if rev == core.REVISION else '  ·  업데이트 필요'))
+        self.conn_text.setText(f'{ssh.host} 연결됨' + ('' if rev == core.REVISION else '  ·  상태 확인 필요' if self._pi_error() else '  ·  업데이트 필요'))
         if not self.svc.get('ok'):
             if action != 'status' or self.svc.get('error') != self.last_err:
                 self.note(f'{action}: {self.svc.get("error")}')
             self.last_err = str(self.svc.get('error'))
-            if action == 'restore':
+            if action == 'restore' or self.next_flow == 'connect':
                 self.next_flow = None          # refused by the Pi: give the buttons back
             if action in ('enter', 'restore'):
-                QMessageBox.critical(self, core.APP_NAME, f'{names[action]} 실패\n\n{self.svc.get("error")}')
+                QMessageBox.critical(self, core.APP_NAME, f'{names[action]} 실패\n\n{core.error_detail(self.svc.get("error"))}')
         else:
             self.last_err = ''
             if action == 'enter':
                 self.note('검사 시작 완료')
                 if self.svc.get('auto_stopped'):
-                    self.note('운영 중 돌던 모터 → 자동 STOP')
+                    self.note('운영 중 돌던 모터를 자동으로 멈췄습니다')
                 self.graph.clear()
             elif action == 'restore':
                 self.note('운영 복구 완료')
             elif action == 'install':
-                self.note('설치 완료.')
+                self.note('설치 완료')
+                if self.svc.get('key_note'):
+                    self.note('Pi가 서비스 키를 거절해 비밀번호로 연결했습니다. 프로그램을 다시 켜면 [설치 / 업데이트]를 한 번 더 눌러야 합니다. 이유: ' + self.svc['key_note'])
         token = self.svc.get('token')
-        if token and (self.bench is None or self.bench.token != token):
-            host = core.pick_bench_host(ssh.host, self.svc.get('ipv4'))
+        if token and 'bench_host' in self.svc:
+            host = self.svc['bench_host']
             if host is None:
-                self.note('Pi IPv4 주소를 찾지 못해 검사 서버(HTTP)에 연결할 수 없습니다 — Pi 네트워크 확인')
+                if not self.bench_err:
+                    self.bench_err = 'PC에서 Pi의 검사 서버에 연결하지 못했습니다.\n[운영 복구]를 누른 뒤 [설치 / 업데이트]를 누르세요'
+                    self.note(self.bench_err.replace('\n', ' '))
                 return
+            self.bench_err = ''
             if self.bench is None or self.bench.token != token or self.bench.host != host:
                 self.bench = core.Bench(host, token)
         elif not token and self.bench is not None and not self.svc.get('session'):
@@ -1793,7 +1906,7 @@ class App(QMainWindow):
                 self.post('state', bench, bench.state(), None)
             except Exception as e:
                 self.post('state', bench, None, e)
-            if (self.can and self.can.get('running')) or time.monotonic() < self.can_watch_until or time.monotonic() - self.can_t > 1.0:
+            if (self.can or {}).get('running') or time.monotonic() < self.can_watch_until or time.monotonic() - self.can_t > 1.0:
                 t_fetch = time.monotonic()
                 try:
                     self.post('can', bench, bench.can_state(), None, t_fetch)
@@ -1825,6 +1938,7 @@ class App(QMainWindow):
             return
         rid = uuid.uuid4().hex
         self.run_id = rid
+        self.start_err = ''
         bench = self.bench
         direction = self.direction
         action = 'start_cw' if direction == 'cw' else 'start_ccw'
@@ -1833,16 +1947,15 @@ class App(QMainWindow):
             bench.motor(action, rid)
             if self.run_id != rid:    # STOP was pressed while START was in flight
                 bench.motor('stop')
-                raise core.BenchError('START 직후 STOP 요청됨 → 정지')
+                raise core.BenchError('START 직후 STOP을 눌러 멈췄습니다')
             threading.Thread(target=self._heartbeat, args=(bench, rid), daemon=True).start()
             return action
 
         def done(res, err):
             if err:
                 self.run_id = None
+                self.start_err = str(err)
                 self.note(f'START 실패: {err}')
-            else:
-                pass
         self.background(go, done=done)
 
     def esc_stop(self):
@@ -1853,9 +1966,17 @@ class App(QMainWindow):
 
     def motor_stop(self):
         bench = self.bench
+        turning = bool(self.run_id) or self._motor_busy()
         self.run_id = None
         if bench is None:
             return
+
+        def failed(res, err):
+            if not err:
+                return
+            self.note(f'STOP 요청 실패: {err}. 모터 전원을 직접 끌 준비를 하세요')
+            if turning:                      # 로그만으로는 못 본다: 돌고 있었으면 바로 알린다
+                QMessageBox.critical(self, core.APP_NAME, '⚠ 정지 명령을 보내지 못했습니다.\n\n모터가 돌고 있으면 모터 전원을 직접 끄세요.\n(Pi는 통신이 끊기면 약 2초 뒤 스스로 모터를 멈춥니다)')
 
         def go():
             last = None
@@ -1866,7 +1987,7 @@ class App(QMainWindow):
                     last = e
                     time.sleep(.15)
             raise last
-        self.background(go, done=lambda res, err: err and self.note(f'STOP 요청 실패: {err} — 물리 전원 차단 준비'))
+        self.background(go, done=failed)
 
     def motor_cmd(self, action):
         if not self.live():
@@ -1894,11 +2015,13 @@ class App(QMainWindow):
 
     def can_start(self, mode, id_range=None, bus=None):
         if not self.live(need_stm=bus is None):
+            self.can_err = '검사 서버나 보드(STM32)가 응답하지 않습니다.'
             return
         start, end = id_range or (self.id_start.text(), self.id_end.text())
         baud, sample = bus or (self.baud.currentText(), self.sample.currentText())
+        timeout, repeat, duration = ('100', '1', '10') if bus else (self.timeout.text(), self.repeat.text(), self.duration.text())   # 검사 모드는 개발자 칸 값에 흔들리지 않는다
         params = dict(mode=mode, baud=baud, sample=sample, start=str(start), end=str(end),
-                      timeout=self.timeout.text(), repeat=self.repeat.text(), duration=self.duration.text(), extra='')
+                      timeout=timeout, repeat=repeat, duration=duration, extra='')
         if mode == 'loopback':
             params.update(start='', end='')
         bench = self.bench
@@ -1908,6 +2031,7 @@ class App(QMainWindow):
             self.bus_job = dict(mode=mode, seen=0, missing=0, done=False)
             self.bus_log.appendPlainText(time.strftime('%H:%M:%S ') + (f'수신 관찰 시작 ({self.duration.text()}초, ID {self.id_start.text()}-{self.id_end.text()})…' if mode == 'listen' else '루프백 시험…'))
         self.can_starting = True
+        self.can_err = ''
         self.can = dict(running=True, rows=[])
         self.background(lambda: bench.can_start(params), done=lambda res, err: self._can_started(err, f'CAN {mode}'))
 
@@ -1919,10 +2043,10 @@ class App(QMainWindow):
     def _prot_tip(self, board=None):
         board = board or self._board_now()
         if board == '1.3':
-            return ('자동 정지 조건 (V1.3)\n· 위치 센서 감지\n· OCD/전류감지 신호 변화\n· 화면 멈춤/통신 끊김 2초\n'
-                    '· 과전류 보호는 STM32 FW가 처리\n\n물리 비상정지(전원 차단)를 대체하지 않습니다.')
-        return ('자동 정지 조건 (V1.8)\n· 과전류: 1250 mA가 0.25초 이어짐 (시작 후 1초는 제외)\n· FG 없음: 회전 펄스가 1.5초 안 들어옴 (구속/고장)\n'
-                '· 위치 센서(원점/시작/끝) 감지\n· STM32 보호 플래그(C31 과전류 / C32 FG)\n· 화면 멈춤/통신 끊김 2초\n\n물리 비상정지(전원 차단)를 대체하지 않습니다.')
+            return ('자동 정지 조건 (V1.3)\n· 위치 센서 감지\n· OCD(전류 감지) 신호 변화\n· 화면이 멈추거나 통신이 2초 끊김\n'
+                    '· 과전류는 STM32가 처리\n\n비상시에는 모터 전원을 직접 끄세요.')
+        return ('자동 정지 조건 (V1.8)\n· 과전류: 1250 mA 이상이 0.25초 이어짐 (시작 후 1초 제외)\n· 회전 신호(FG)가 1.5초 동안 없음 (모터 걸림)\n'
+                '· 위치 센서(원점, 시작, 끝) 감지\n· STM32 보호 동작 (C31 과전류, C32 FG)\n· 화면이 멈추거나 통신이 2초 끊김\n\n비상시에는 모터 전원을 직접 끄세요.')
 
     # ------------------------------------------------------------------ SD clone
     def clone_click(self):
@@ -1930,14 +2054,14 @@ class App(QMainWindow):
             QMessageBox.warning(self, core.APP_NAME, '먼저 Pi에 [연결]하세요.')
             return
         if self.clone.get('running'):
-            if self.ask('SD 복제를 중지할까요?\n새 카드는 쓸 수 없는 상태가 되고, 다시 복제해야 합니다.', warn=True):
+            if self.ask('SD 복제를 중지할까요?\n\n중지하면 새 카드는 쓸 수 없습니다. 처음부터 다시 복제해야 합니다.', warn=True):
                 self.svc_q.put('clone-cancel')
             return
         if self.svc.get('service_revision') != core.REVISION:
             QMessageBox.warning(self, core.APP_NAME, 'Pi 검사 프로그램이 예전 버전입니다.\n먼저 [Pi 설치 / 업데이트]를 누르세요.')
             return
         if not self.svc.get('session'):
-            QMessageBox.warning(self, core.APP_NAME, '먼저 [검사 시작]을 누르세요.\nSD 복제는 운영 프로그램을 멈춘 상태에서 합니다.')
+            QMessageBox.warning(self, core.APP_NAME, '먼저 [검사 시작]을 누르세요.\n운영 프로그램을 멈춘 상태에서만 복제할 수 있습니다.')
             return
         self.note('SD 복제: USB 리더 확인…')
         self.clone_easy = False
@@ -1949,13 +2073,14 @@ class App(QMainWindow):
         if err is not None or not (res or {}).get('ok'):
             msg = str(err) if err is not None else str((res or {}).get('error'))
             self.note(f'SD 복제 ({action}): {msg}')
+            text = core.ko_error(msg)
             if action == 'clone-status':
                 self.clone_lost = True
             elif self.clone_easy and action != 'clone-cancel':
-                self.easy.clone_stopped(msg)
+                self.easy.clone_stopped(text)
                 self.clone_lost = action.startswith('clone-start')     # the copy may have started anyway: _clone_tick asks until the Pi answers
             else:
-                QMessageBox.critical(self, core.APP_NAME, f'SD 복제\n\n{msg}')
+                QMessageBox.critical(self, core.APP_NAME, f'SD 복제를 하지 못했습니다.\n\n{core.error_detail(msg)}')
             return
         was = self.clone
         self.clone = res.get('clone') or {}
@@ -1997,9 +2122,9 @@ class App(QMainWindow):
     def _clone_pick(self, res):
         src, targets = res['source'], res['targets']
         gb = lambda b: f'{b / 1e9:.1f} GB'
-        head = f'원본: {src["disk"]} {gb(src["size"])} · 사용 {gb(src["used"])} · 새 카드 최소 {gb(src["need"])}'
+        head = f'원본: {src["disk"]} {gb(src["size"])} (사용 {gb(src["used"])})\n새 카드는 {gb(src["need"])} 이상이어야 합니다'
         if not targets:
-            QMessageBox.information(self, core.APP_NAME, f'Pi USB 리더에 꽂힌 SD카드가 없습니다.\n\n{head}\n\n새 SD카드를 USB 리더에 꽂아 Pi USB 포트에 연결한 뒤 다시 누르세요.')
+            QMessageBox.information(self, core.APP_NAME, f'새 SD카드를 찾지 못했습니다.\n\n새 SD카드를 USB 리더에 넣어 Pi에 꽂은 뒤 다시 누르세요.\n\n{head}')
             return
         tree = core.disk_tree(res.get('disks') or [])
         labels = [f'/dev/{t["name"]} · {t["model"]} · {gb(t["size"])} · {core.card_condition(t)}' + ('' if t['fits'] else ('  ✖ 사용 중' if t.get('in_use') else '  ✖ 용량 부족')) for t in targets]
@@ -2009,24 +2134,24 @@ class App(QMainWindow):
         i, typed = picked
         t = targets[i]
         if not t['fits']:
-            why = f'사용 중인 디스크 ({", ".join(t["in_use"])})' if t.get('in_use') else f'용량 부족: {gb(t["size"])} < 필요 {gb(src["need"])}'
-            QMessageBox.critical(self, core.APP_NAME, f'⚠ /dev/{t["name"]} 는 복제 대상으로 쓸 수 없습니다.\n\n{why}\n\n복제하지 않았습니다.')
+            why = f'사용 중인 디스크 ({", ".join(t["in_use"])})' if t.get('in_use') else f'용량 부족: {gb(t["size"])}, 필요한 용량 {gb(src["need"])}'
+            QMessageBox.critical(self, core.APP_NAME, f'이 카드(/dev/{t["name"]})에는 복제할 수 없습니다.\n\n{why}\n\n복제하지 않았습니다.')
             return
         if typed.strip() != t['name']:
-            QMessageBox.critical(self, core.APP_NAME, f'⚠ 장치 이름이 선택과 다릅니다.\n\n선택: {t["name"]}\n입력: {typed.strip() or "(빈칸)"}\n\n복제하지 않았습니다. 위 디스크 목록에서 이름을 다시 확인하세요.')
+            QMessageBox.critical(self, core.APP_NAME, f'⚠ 장치 이름이 선택과 다릅니다.\n\n선택: {t["name"]}\n입력: {typed.strip() or "(빈칸)"}\n\n복제하지 않았습니다. 디스크 목록에서 이름을 다시 확인하세요.')
             return
         pi_os = {'vfat', 'ext4'} <= {p['fstype'] for p in t['parts']}
-        if pi_os and not self.ask(f'⚠ /dev/{t["name"]} 에 라즈베리 OS가 들어 있습니다.\n다른 장비의 부팅 카드일 수 있습니다. 지우고 복제할까요?', warn=True):
+        if pi_os and not self.ask(f'⚠ 이 카드(/dev/{t["name"]})에는 라즈베리 OS가 들어 있습니다.\n다른 장비의 카드가 아닌지 확인하세요.\n\n지우고 복제할까요?', warn=True):
             return
         if not self.ask(f'/dev/{t["name"]} ({t["model"]} {gb(t["size"])})의 모든 데이터를 지우고 복제를 시작합니다.\n'
-                        '호스트네임·설정은 원본 그대로 (네트워크 ID만 새로). 진행할까요?', warn=True):
+                        '장비 이름과 설정은 원본과 같습니다.\n\n시작할까요?', warn=True):
             return
         self.svc_q.put(f'clone-start-{t["name"]}')
 
     def _clone_dialog(self, head, tree, labels):
         """Disk list like lsblk + target choice + typed device name -> (index, typed) or None."""
         dlg = QDialog(self)
-        dlg.setWindowTitle('SD 복제 — 대상 카드 선택')
+        dlg.setWindowTitle('SD 복제할 카드 선택')
         v = QVBoxLayout(dlg)
         v.addWidget(label(head, 'muted'))
         v.addWidget(label('디스크 목록 (lsblk)', 'cardTitle'))
@@ -2042,11 +2167,11 @@ class App(QMainWindow):
         row.addWidget(combo, 1)
         v.addLayout(row)
         row2 = QHBoxLayout()
-        row2.addWidget(label('확인: 장치 이름 입력 (예: sda)', 'muted'))
+        row2.addWidget(label('확인을 위해 장치 이름을 입력하세요 (예: sda)', 'muted'))
         name = QLineEdit()
         row2.addWidget(name, 1)
         v.addLayout(row2)
-        v.addWidget(label('선택한 카드의 모든 데이터가 지워집니다. 위 목록에서 ★ 원본이 아닌지, 크기·이름이 맞는지 확인하세요.', 'muted', wrap=True))
+        v.addWidget(label('⚠ 선택한 카드의 모든 데이터가 지워집니다.\n★ 원본 카드가 아닌지, 이름과 크기가 맞는지 확인하세요.', 'muted', wrap=True))
         bb = QDialogButtonBox()
         ok_b = bb.addButton('복제 시작', QDialogButtonBox.ButtonRole.AcceptRole)
         bb.addButton('취소', QDialogButtonBox.ButtonRole.RejectRole)
@@ -2062,13 +2187,12 @@ class App(QMainWindow):
         c = self.clone
         if c.get('done'):
             self.note('SD 복제 완료')
-            QMessageBox.information(self, core.APP_NAME, f'SD 복제 완료 (/dev/{c.get("dev")})\n\n'
-                                    '1. USB 리더에서 새 카드를 빼서 다른 장비에 꽂으세요.\n'
-                                    '2. ⚠ 이 Pi를 재부팅하기 전에 새 카드를 꼭 빼세요\n   (같은 ID 카드 2장이 꽂혀 있으면 부팅이 꼬일 수 있음).\n'
-                                    '3. 끝나면 [운영 복구].' + (f'\n\n참고: {c["warn"]}' if c.get('warn') else ''))
+            QMessageBox.information(self, core.APP_NAME, f'SD 복제가 끝났습니다 (/dev/{c.get("dev")}).\n\n'
+                                    '1. 지금 새 카드를 빼세요.\n   이 Pi를 재부팅하기 전에 꼭 빼야 합니다.\n'
+                                    '2. 모두 끝났으면 [운영 복구]를 누르세요.' + (f'\n\n참고: {c["warn"]}' if c.get('warn') else ''))
         else:
             self.note(f'SD 복제 {c.get("phase", "")}: {c.get("error", "")}')
-            QMessageBox.critical(self, core.APP_NAME, f'SD 복제 {c.get("phase", "실패")}\n\n{c.get("error", "")}')
+            QMessageBox.critical(self, core.APP_NAME, f'SD 복제 {c.get("phase") or "실패"}\n\n{core.error_detail(c.get("error") or "원인을 알 수 없습니다. 다시 복제하세요.")}')
 
     def _clone_tick(self):
         """From the UI timer: follow a running clone (and check once after connecting)."""
@@ -2102,18 +2226,17 @@ class App(QMainWindow):
             self.feeder_id.setText(core.ids_text(ids))
 
     def feeder_cmd(self, key, confirmed=False, ids=None, bus=None):
-        if bus is not None and not self.live(need_stm=False):
-            return
-        if bus is None and not self.live():
+        if not self.live(need_stm=bus is None):
+            self.can_err = '검사 서버나 보드(STM32)가 응답하지 않습니다.'
             return
         text, need = core.FEEDER_CMDS[key]
         from_field = ids is None             # easy mode passes its own IDs and leaves the developer field alone
         try:
             ids = list(ids) if ids is not None else core.parse_id_list(self.feeder_id.text())
             if not ids:
-                raise ValueError('ID 없음')
+                raise ValueError('ID를 넣으세요')
         except ValueError as e:
-            QMessageBox.warning(self, core.APP_NAME, f'급이기 ID 오류: {e}\n예) 127 / 1-30, 35')
+            QMessageBox.warning(self, core.APP_NAME, f'급이기 ID를 확인하세요.\n{e}\n\n예: 127 또는 1-30, 35')
             return
         cid = core.ids_text(ids)
         target = f'ID {cid}' + (f' ({len(ids)}대)' if len(ids) > 1 else '')
@@ -2125,28 +2248,29 @@ class App(QMainWindow):
                 if not 1 <= value <= core.FEEDER_VALUE_MAX:
                     raise ValueError
             except ValueError:
-                QMessageBox.warning(self, core.APP_NAME, f'값은 1~{core.FEEDER_VALUE_MAX} 사이로 넣으세요.')
+                QMessageBox.warning(self, core.APP_NAME, f'보낼 양은 1~{core.FEEDER_VALUE_MAX} 사이로 넣으세요.')
                 return
         if confirmed:
             pass
         elif key == 'fasting':
-            if not self.ask(f'급이기 {target}의 절식 상태를 바꿉니다.\n(누를 때마다 절식 ↔ 해제)\n\n진행할까요?'):
+            if not self.ask(f'급이기 {target}의 절식 상태를 바꿉니다.\n누를 때마다 절식과 해제가 바뀝니다.\n\n보낼까요?'):
                 return
         elif key != 'read':
-            extra = {'feed': '사료가 실제로 나옵니다.', 'eject': '모터가 실제로 돕니다. 손·이물질 확인.'}[key]
+            extra = {'feed': '실제로 사료가 나옵니다.', 'eject': '실제로 모터가 돕니다. 손과 이물질을 치우세요.'}[key]
             amount = '급이기 설정값' if from_feeder else f'값 {value}'
-            if not self.ask(f'급이기 {target} [{text}] · {amount}\n{extra}\n\n진행할까요?', warn=True):
+            if not self.ask(f'급이기 {target}에 [{text}] 명령을 보냅니다.\n양: {amount}\n\n⚠ {extra}\n\n보낼까요?', warn=True):
                 return
         if from_field:
             core.save_settings(feeder_id=str(cid))
         baud, sample = bus or (self.baud.currentText(), self.sample.currentText())
         params = dict(mode='command', baud=baud, sample=sample, id=str(cid), cmd=key,
-                      value=value, value_from='feeder' if from_feeder else 'manual', timeout=self.timeout.text())
+                      value=value, value_from='feeder' if from_feeder else 'manual', timeout='100' if bus else self.timeout.text())
         if key != 'read':
             params.update(confirm_cmd=key, confirm_id=str(cid))   # only after the dialog above was accepted
         bench = self.bench
         self._clear_table()
         self.can_starting = True
+        self.can_err = ''
         self.can = dict(running=True, rows=[])
         self.background(lambda: bench.can_start(params), done=lambda res, err: self._can_started(err, f'급이기 {cid} {text}'))
 
@@ -2155,6 +2279,7 @@ class App(QMainWindow):
         self.can_started_t = time.monotonic()
         if err:
             self.can = {}
+            self.can_err = str(err)
             self.note(f'{what}: {err}')
         else:                      # results every 0.2 s from now on, even if the job ends before we ever see it running
             try:
@@ -2197,6 +2322,7 @@ class App(QMainWindow):
             bench, res, err = p
             if bench is self.bench and err is None:
                 self.state, self.state_t = res, time.monotonic()
+                self.bench_err = ''
                 if res.get('ok') and res.get('seq') != self.last_seq and res.get('regs') and res.get('board') != '1.3':
                     self.last_seq = res.get('seq')
                     self.graph.add(time.monotonic(), int(res['regs'][20]))
@@ -2220,9 +2346,9 @@ class App(QMainWindow):
         elif kind == 'trust':
             host, kv, new_fp, old_fp, ev, box = p
             if kv == 'new':
-                msg = f'처음 접속하는 장비입니다.\n{host}\n{new_fp}\n\n맞으면 [Yes]'
+                msg = f'처음 연결하는 장비입니다: {host}\n\n이 장비에 연결할까요?\n\n담당자용 키: {new_fp}'
             else:
-                msg = f'⚠ {host} 장비 키가 바뀜\n이전: {old_fp}\n현재: {new_fp}\n\nSD카드 교체·OS 재설치한 경우만 [Yes]'
+                msg = f'⚠ 전에 연결했던 장비와 다릅니다: {host}\n\nPi나 SD카드를 바꿨거나 OS를 다시 설치했으면 [예]를 누르세요.\n모르겠으면 [아니요]를 누르고 담당자를 부르세요.\n\n담당자용 키\n이전: {old_fp}\n현재: {new_fp}'
             try:
                 box['ok'] = self.ask(msg, warn=kv != 'new')
             finally:
@@ -2253,77 +2379,83 @@ class App(QMainWindow):
 
     def _update_banner(self):
         self.clone_bar.setVisible(bool(self.clone.get('running')) and not self.busy_svc)
+        if not self.clone.get('running'):
+            self.clone_t0 = None
         s = self.svc
         el = int(time.monotonic() - self.busy_since)
-        steps = {'install': ('설치 중', 'Pi에 검사 서버 파일 복사 → 설치 → 상태 확인'),
-                 'enter': ('검사 시작 중', '운영 프로그램 정지 → 검사 서버 시작 → STM32 응답 확인\n실패하면 자동으로 운영 복구'),
-                 'restore': ('운영 복구 중', '검사 서버 종료 → 운영 프로그램 재시작 → 포트 확인')}
+        steps = {'install': ('설치 중', 'Pi에 검사 프로그램을 복사하고 설치합니다'),
+                 'enter': ('검사 시작 중', '운영 프로그램을 멈추고 검사 서버를 켭니다\n실패하면 자동으로 되돌립니다'),
+                 'restore': ('운영 복구 중', '검사 서버를 끄고 운영 프로그램을 다시 켭니다')}
         if self.upd['state'] == 'downloading':
             self._banner(f'⬇ 새 버전 {self.upd["info"]["version"]} 받는 중 {self.upd["pct"]}%  ·  끝나면 프로그램이 다시 켜집니다', 'busy')
             self._upd_button()
             return
-        if self.busy_svc:
-            title, tip = steps[self.busy_svc]
-            extra = f'  ·  {self.progress_text}' if self.busy_svc == 'install' and self.progress_text else ''
+        busy = self.busy_svc                 # 작업 스레드가 중간에 지울 수 있으므로 한 번만 읽는다
+        if busy:
+            title, tip = steps[busy]
+            extra = f'  ·  {self.progress_text}' if busy == 'install' and self.progress_text else ''
             self._banner(f'⏳ {title}…  {el}초{extra}', 'busy', tip + '\n끝날 때까지 기다리세요')
         elif self.clone.get('running'):
             c = self.clone
             gb = lambda b: f'{(b or 0) / 1e9:.1f}'
             extra = f'  ·  {gb(c.get("copied"))}/{gb(c.get("used"))} GB' if c.get('copied') else ''
             self._banner(f'💾 SD 복제 중 {c.get("pct", 0):.0f}%  ·  {c.get("phase", "")}{extra}  ·  /dev/{c.get("dev", "")}', 'busy',
-                         '복제가 끝날 때까지 USB 리더를 빼지 마세요. 중지하려면 [복제 중지]')
+                         '복제가 끝날 때까지 USB 리더와 전원을 빼지 마세요')
             pct = max(0.0, min(100.0, float(c.get('pct') or 0)))
             left = ''
-            if c.get('started') and pct >= 12:            # rough time left from the copy speed so far
-                try:
-                    secs = (time.time() - float(c['started'])) * (100 - pct) / pct
-                    left = f'  ·  남은 시간 약 {int(secs // 60)}분 {int(secs % 60):02d}초' if secs < 6 * 3600 else ''
-                except (TypeError, ValueError, ZeroDivisionError):
-                    left = ''
+            if not self.clone_t0 or pct < self.clone_t0[1]:
+                self.clone_t0 = (time.monotonic(), pct)
+            t0, p0 = self.clone_t0                        # Pi 시계는 틀릴 수 있어 이 PC에서 본 속도로 계산한다
+            if pct >= 12 and pct - p0 >= 3:
+                secs = (time.monotonic() - t0) * (100 - pct) / (pct - p0)
+                left = f'  ·  남은 시간 약 {int(secs // 60)}분 {int(secs % 60):02d}초' if secs < 6 * 3600 else ''
             self.clone_bar.setValue(int(pct * 10))
             self.clone_bar.setFormat(f'SD 복제 {pct:.0f}%  ·  {c.get("phase", "")}{extra}{left}')
         elif self.searching:
-            self._banner(f'🔍 {self.progress_text or "IP 검색 중"}  ({el}초)', 'busy', '같은 공유기와 PC↔Pi 1:1 직결을 모두 찾습니다')
+            self._banner(f'🔍 {self.progress_text or "IP 검색 중"}  ({el}초)', 'busy', '공유기 연결과 PC 직접 연결을 모두 찾습니다')
         elif self.connecting:
             self._banner(f'⏳ {self.ssh.host if self.ssh else ""} 연결 중…  {el}초', 'busy')
+        elif self._pi_error():
+            err = self._pi_error()
+            self._banner(f'⚠ {self.ssh.host if self.ssh else ""}  ·  Pi 상태를 확인하지 못했습니다', 'warn', core.error_detail(err))
         elif self.svc_error and self.stack.currentIndex() == 0 and self._install_needed():
             host = self.ssh.host if self.ssh else ''
             if self.install_err:
-                self._banner(f'⚠ {host}  ·  설치 실패 · 아래 [설치 / 업데이트]를 다시 누르세요', 'warn', self.install_err)
+                self._banner(f'⚠ {host}  ·  설치하지 못했습니다. 아래 [설치 / 업데이트]를 다시 누르세요', 'warn', core.error_detail(self.install_err))
             else:
                 self._banner(f'⚠ {host}  ·  새 Pi입니다. 아래 [설치 / 업데이트]를 누르세요', 'warn',
-                             'Pi에 검사 프로그램이 아직 없습니다. 버튼을 누르고 Pi 비밀번호를 입력하면 약 1분 만에 설치됩니다.')
+                             'Pi에 검사 프로그램이 아직 없습니다. 설치는 약 1분 걸립니다')
         elif self.svc_error:
             err = self.svc_error.lstrip('!')
-            self._banner('✗ ' + err.splitlines()[0][:90], 'err', err)
+            self._banner('✗ ' + (core.ko_error(err).splitlines() or ['알 수 없는 오류'])[0][:90], 'err', core.error_detail(err))
         elif not self.ssh or not s:
             if self.stack.currentIndex() == 0:
-                self._banner('연결된 장비 없음  ·  아래 [장비 찾기 · 연결]을 누르세요', 'idle', 'IP는 자동으로 찾습니다 (공유기 · PC 직결)')
+                self._banner('연결된 장비 없음  ·  아래 [장비 찾기 · 연결]을 누르세요', 'idle', 'IP는 자동으로 찾습니다')
             else:
-                self._banner('연결된 장비 없음  ·  IP를 넣고 [연결]  (모르면 [IP 검색])', 'idle', 'IP를 모르면 [IP 검색] (PC↔Pi 1:1 직결도 찾음)')
+                self._banner('연결된 장비 없음  ·  IP를 넣고 [연결]을 누르세요. 모르면 [IP 검색]', 'idle', 'IP를 모르면 [IP 검색]을 누르세요')
         elif s.get('service_revision') != core.REVISION:
-            self._banner((f'⚠ {self.ssh.host}  ·  새 Pi입니다. 아래 버튼을 누르세요' if self.stack.currentIndex() == 0 else
-                          f'⚠ {self.ssh.host}  ·  Pi 업데이트 필요  →  ' + ('먼저 [운영 복구], 그다음 [Pi 설치 / 업데이트]' if s.get('session') else '[Pi 설치 / 업데이트]')), 'warn',
+            self._banner((f'⚠ {self.ssh.host}  ·  Pi 업데이트가 필요합니다. 아래 버튼을 누르세요' if self.stack.currentIndex() == 0 else
+                          f'⚠ {self.ssh.host}  ·  Pi 업데이트가 필요합니다. ' + ('[운영 복구]를 누른 뒤 [Pi 설치 / 업데이트]를 누르세요' if s.get('session') else '[Pi 설치 / 업데이트]를 누르세요')), 'warn',
                          f'Pi 검사 서버 rev {s.get("service_revision")} / 이 프로그램 rev {core.REVISION}')
         elif not s.get('ok'):
             err = str(s.get('error'))
-            self._banner('✗ ' + err.splitlines()[0][:90], 'err', err)
+            self._banner('✗ ' + (core.ko_error(err).splitlines() or ['알 수 없는 오류'])[0][:90], 'err', core.error_detail(err))
         elif s.get('session'):
-            if self.live():
-                self._banner(f'● 검사 중 · {self.ssh.host} · 보드 {s.get("board")} · STM32 OK', 'ok',
-                             '운영 프로그램 정지 상태. 끝나면 [운영 복구]')
-            elif self.stack.currentIndex() == 0 and self.easy.clone_only():
-                self._banner(f'● {self.ssh.host} · SD 복제 준비됨', 'ok', '운영 프로그램 정지 상태. 모두 끝나면 [끝내기 · 운영 복구]')
+            if self.stack.currentIndex() == 0 and self.easy.clone_only():
+                self._banner(f'● {self.ssh.host} · SD 복제 준비됨', 'ok', '모두 끝나면 [끝내기 · 운영 복구]를 누르세요')
+            elif self.live():
+                self._banner(f'● 검사 중 · {self.ssh.host} · 보드 {s.get("board")} · STM32 정상', 'ok',
+                             '운영 프로그램이 멈춰 있습니다. 끝나면 [운영 복구]를 누르세요')
             elif self.stack.currentIndex() == 0 and self.easy.feed_only() and self.live(need_stm=False):
                 self._banner(f'● 검사 중 · {self.ssh.host} · {easy_flow.PRODUCTS[self.easy.product]["name"]} · CAN {self.easy.bus_text()}', 'ok',
-                             '급이기 보드 검사: 보드(STM32) 응답은 필요 없음. 모두 끝나면 [검사 끝내기 · 운영 복구]')
+                             '모두 끝나면 [검사 끝내기 · 운영 복구]를 누르세요')
             else:
                 self._banner(f'⚠ 검사 중 · STM32 응답 없음 · {self.ssh.host}', 'warn',
-                             '보드 선택·UART 배선·STM32 전원 확인. [운영 복구]는 가능')
+                             '보드 선택, UART 케이블, 보드 전원을 확인하세요. [운영 복구]는 할 수 있습니다')
         else:
             on = [n for n, r in (s.get('pm2') or {}).items() if r.get('status') == 'online']
             self._banner(f'✓ {self.ssh.host} 연결됨' if self.stack.currentIndex() == 0 else f'✓ {self.ssh.host} 연결됨 · 운영 중: {", ".join(on) or "없음"}', 'ok',
-                         '[검사 시작] → 운영 프로그램을 멈추고 검사 상태로 전환')
+                         '[검사 시작]을 누르면 운영 프로그램을 멈추고 검사합니다')
 
     def _refresh_body(self):
         if self.stack.currentIndex() == 0:
@@ -2337,7 +2469,7 @@ class App(QMainWindow):
         board = s.get('board') if s.get('session') else (self.chosen_board() or s.get('detected_board'))
         self.subtitle.setText(f'PCB V{board} · FW {"3" if board == "1.3" else "4"}.x' if board else 'PCB —')
         det = s.get('detected_board')
-        self.detected.setText(f'감지: {det}' if det else ('감지 실패 → 직접 선택' if s.get('detect_source') else ''))
+        self.detected.setText(f'감지: {det}' if det else ('감지 실패. 직접 고르세요' if s.get('detect_source') else ''))
         self.detected.setToolTip(str(s.get('detect_source', '')))
         self.board.setEnabled(not s.get('session') and not self.busy_svc)
         self.prot_text.setToolTip(self._prot_tip(board))
@@ -2347,20 +2479,22 @@ class App(QMainWindow):
                 self._card(name, '—', MUTED)
             elif name in pm2:
                 st = pm2[name]['status']
-                self._card(name, st.upper(), GREEN if st == 'online' else (RED if st == 'errored' else MUTED))
+                self._card(name, {'online': '실행 중', 'stopped': '정지', 'errored': '오류', 'launching': '켜는 중', 'stopping': '끄는 중'}.get(st, st), GREEN if st == 'online' else (RED if st == 'errored' else MUTED))
             else:
-                self._card(name, '없음 (건너뜀)', MUTED)
+                self._card(name, '없음', MUTED)
         sv = (s.get('service') or {}).get('status') if s else None
-        if self.busy_svc:
-            self._card('service', {'enter': '전환 중…', 'restore': '복구 중…', 'install': '설치 중…'}[self.busy_svc], AMBER)
+        busy_svc = self.busy_svc
+        if busy_svc:
+            self._card('service', {'enter': '시작 중…', 'restore': '복구 중…', 'install': '설치 중…'}[busy_svc], AMBER)
         else:
-            self._card('service', ('ACTIVE' if sv == 'active' else (sv or '—').upper()) + (' · 세션' if s.get('session') else ''),
+            self._card('service', ({'active': '실행 중', 'inactive': '꺼짐', 'failed': '오류', 'activating': '켜는 중', 'deactivating': '끄는 중'}.get(sv, sv or '—')) + (' (검사 중)' if s.get('session') else ''),
                        GREEN if sv == 'active' else (RED if s.get('session') else MUTED))
         live = self.live()
         if live:
-            self._card('stm', f'OK  {self.state.get("age", 0) * 1000:.0f} ms', GREEN)
+            self._card('stm', f'정상  {(self.state.get("age") or 0) * 1000:.0f} ms', GREEN)
         elif self.bench and self.state:
-            self._card('stm', (self.state.get('error') or '응답 없음')[:22], RED)
+            self._card('stm', '응답 없음', RED)
+            self.svc_cards['stm'].setToolTip(core.error_detail(self.state.get('error') or '응답 없음'))
         else:
             self._card('stm', '—', MUTED)
 
@@ -2368,7 +2502,7 @@ class App(QMainWindow):
         self.b_enter.setEnabled(ready and not s.get('session'))
         self.b_restore.setEnabled(bool(self.ssh and s.get('session') and not self.busy_svc))
         self.b_install.setEnabled(not self.busy_svc and not s.get('session'))
-        self.b_install.setToolTip('검사 중에는 설치할 수 없음 → 먼저 [운영 복구]' if s.get('session') else 'Pi에 검사 서버 설치 / 업데이트 (pi 비밀번호 필요)')
+        self.b_install.setToolTip('검사 중에는 설치할 수 없습니다. 먼저 [운영 복구]를 누르세요' if s.get('session') else 'Pi에 검사 프로그램을 설치하거나 최신으로 바꿉니다 (약 1분)')
         self.b_connect.setEnabled(not self.busy_svc)
 
         m = (self.state or {}).get('motor', {}) if live else {}
@@ -2435,19 +2569,26 @@ class App(QMainWindow):
         ids = self.registered_ids()
         if fc is None:
             self.feeder_cfg.setText('등록 ID: —')
-            self.feeder_cfg.setToolTip('DSMCFeed 설정 없음' if s else '연결 후 표시')
+            self.feeder_cfg.setToolTip('DSMCFeed 설정이 없습니다' if s else '연결하면 보입니다')
         else:
             stalls = '\n'.join(f'  ID {v} = 칸 {k}' for k, v in sorted((fc.get('feeders') or {}).items(), key=lambda kv: kv[1]))
             self.feeder_cfg.setText(f'등록 ID: {core.ids_text(sorted(set(ids))) if ids else "없음"}' + (f' ({len(set(ids))}대)' if len(set(ids)) > 1 else ''))
-            self.feeder_cfg.setToolTip('이 DSMC 운영 설정(/home/pi/dsmc.feed/config.js)에 등록된 급이기\n' + (stalls or '  없음')
+            self.feeder_cfg.setToolTip('이 DSMC 운영 설정에 등록된 급이기\n' + (stalls or '  없음')
                                        + (f'\nDSMC 자체 CAN ID: {fc["canid"]}' if fc.get('canid') is not None else ''))
         self.b_use_cfg.setEnabled(bool(ids))
         self.b_use_ok.setEnabled(bool(self.responded))
         c = self.can if live else None
+        if self.can_err:
+            self.can_status.setText('시작하지 못했습니다: ' + core.ko_error(self.can_err))
+            self.can_status.setToolTip('')
+        elif not c:
+            self.can_status.setText('—')
+            self.can_status.setToolTip('')
         if c:
-            self.can_status.setText(f'{c.get("status")}  ·  보냄 {c.get("tx")}  받음 {c.get("rx")}  오류 {c.get("errors")}')
+            if not self.can_err:
+                self.can_status.setText(f'{core.can_status_text(c.get("status") or "시작하는 중")}  ·  보냄 {c.get("tx") or 0}  ·  받음 {c.get("rx") or 0}  ·  오류 {c.get("errors") or 0}')
             self.can_status.setToolTip(f'CAN 칩 오류 카운터: TEC {c.get("tec")} / REC {c.get("rec")} / EFLG 0x{int(c.get("eflg") or 0):02X}\n'
-                                       'TEC·REC가 계속 오르면 배선·종단저항·속도 확인 (128 이상이면 통신 불안정)')
+                                       'TEC, REC가 계속 오르면 배선, 종단저항, 속도를 확인하세요')
             self.can_bar.setMaximum(max(1, int(c.get('total') or 1)))
             self.can_bar.setValue(int(c.get('progress') or 0))
             rows = c.get('rows') or []
@@ -2466,14 +2607,14 @@ class App(QMainWindow):
                     elif result == 'NOT OBSERVED':
                         job['missing'] += 1
                     else:
-                        self.bus_log.appendPlainText('  루프백 PASS — Pi ↔ CAN 칩 정상' if result == 'LOOPBACK PASS' else '  루프백 FAIL — CAN 칩/SPI 배선 확인')
+                        self.bus_log.appendPlainText('  루프백 PASS: CAN 칩 정상' if result == 'LOOPBACK PASS' else '  루프백 FAIL: CAN 칩과 SPI 배선을 확인하세요')
                     continue
                 new_table = True
                 self.note(f'CAN {ident} · {result}: {fw}' + (f' · {raw}' if raw else '') + (f' · {ms} ms' if ms else ''))
             job = self.bus_job
             if job and not job['done'] and not c.get('running') and (job['seen'] or job['missing']):
                 job['done'] = True
-                self.bus_log.appendPlainText(f'  관찰 끝 · 들린 ID {job["seen"]}개 · 안 들린 ID {job["missing"]}개')
+                self.bus_log.appendPlainText(f'  관찰 끝: 들린 ID {job["seen"]}개, 안 들린 ID {job["missing"]}개')
             if new_table:
                 summ = core.summarize_can_rows([r for r in rows if (list(r) + ['', ''])[1] not in BUS_RESULTS])
                 reg = set(self.registered_ids())
@@ -2518,7 +2659,7 @@ class App(QMainWindow):
             self.motor_msg.setText(mm.get('message', ''))
             return
         if not live:
-            self.motor_reason.setText('검사 시작 후 사용' if self.bench is None else 'STM32 응답 대기 중…')
+            self.motor_reason.setText('[검사 시작]을 누르면 쓸 수 있습니다' if self.bench is None else 'STM32 응답을 기다리는 중…')
             self._style(self.motor_reason, f'font-size:11pt; font-weight:bold; color:{MUTED};')
             self.motor_checks.setText('')
             self.motor_msg.setText('')
@@ -2526,27 +2667,36 @@ class App(QMainWindow):
         self.motor_msg.setText(m.get('message', ''))
         if busy or (dec and dec['running']):
             self.motor_reason.setText('구동 중')
-            self.motor_reason.setToolTip('아래 항목 중 하나라도 ✗가 되면 자동 정지')
+            self.motor_reason.setToolTip('아래 항목 중 하나라도 ✗가 되면 자동으로 멈춥니다')
             self._style(self.motor_reason, f'font-size:11pt; font-weight:bold; color:{GREEN};')
             rows = core.run_watch(self.state)
         else:
             title, _detail, level = core.stop_reason(m.get('message', ''))
             self.motor_reason.setText(('마지막 결과: ' if m.get('message') else '') + title)
+            if self.start_err and level != 'alarm':      # '모터 전원을 직접 끄세요' 경고를 가리지 않는다
+                title, level = 'START를 하지 못했습니다: ' + core.ko_error(self.start_err), 'stop'
+                self.motor_reason.setText(title)
             self._style(self.motor_reason, f'font-size:11pt; font-weight:bold; color:{RED if level == "alarm" else (AMBER if level == "stop" else INK)};')
             rows = core.start_checks(self.state, self.direction, can_run)
             ready = all(ok for ok, _ in rows)
             self.motor_reason.setToolTip('')
-            rows = [(ready, 'START 가능' if ready else 'START 불가 — ✗ 확인')] + rows
+            rows = [(ready, 'START 가능' if ready else 'START 불가: ✗ 항목을 확인하세요')] + rows
         self.motor_checks.setText('<br>'.join(f'{mark(ok)} {text}' for ok, text in rows))
 
     def closeEvent(self, event):
-        if self.state and self.state.get('motor', {}).get('busy') and self.bench:
+        if self.easy.motor_active():          # 아래 묻는 창이 떠 있는 동안 다음 방향이 시작되면 안 된다
+            self.easy.abort('중단됨 (프로그램 종료)')
+        if self.bench and (self.run_id or (self.state or {}).get('motor', {}).get('busy')):
             self.run_id = None
             try:
                 self.bench.motor('stop')      # synchronous: sent before the window goes away
             except Exception:
                 pass
-        if self.svc.get('session') and self.upd['state'] != 'restarting' and not self.ask('Pi 운영 프로그램이 멈춰 있습니다.\n\n[운영 복구]를 하지 않고 종료할까요?', warn=True):
+        busy = {'install': 'Pi에 설치하는 중입니다. 지금 끄면 설치가 끝나지 않을 수 있습니다.', 'enter': '검사를 시작하는 중입니다. 지금 끄면 운영 프로그램이 멈춘 채로 남을 수 있습니다.',
+                'restore': '운영 프로그램을 되돌리는 중입니다. 끝난 뒤 끄는 것이 안전합니다.'}.get(self.busy_svc)
+        why = busy or ('SD 복제 중입니다. 프로그램을 꺼도 Pi에서 복제는 계속되고, 운영 프로그램은 멈춘 채로 남습니다.' if self.clone.get('running') else
+                       'Pi 운영 프로그램이 아직 멈춰 있습니다. [운영 복구]를 먼저 하세요.' if self.svc.get('session') else '')
+        if why and self.upd['state'] != 'restarting' and not self.ask(why + '\n\n그래도 프로그램을 끌까요?', warn=True):
             event.ignore()
             return
         try:
@@ -2562,7 +2712,7 @@ class App(QMainWindow):
 LIGHT_QSS = """
 QWidget { font-family: 'Malgun Gothic'; }
 QDialog, QMessageBox, QInputDialog, QFileDialog { background: #ffffff; color: #17263c; }
-QMessageBox QLabel { font-size: 10.5pt; min-width: 300px; }
+QMessageBox QLabel { font-size: 10.5pt; }
 QDialogButtonBox QPushButton, QMessageBox QPushButton { min-width: 84px; }
 QLabel, QCheckBox, QRadioButton, QGroupBox { color: #17263c; }
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit, QListView, QTreeView, QTableView, QTableWidget {
