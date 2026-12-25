@@ -271,6 +271,7 @@ class App(QMainWindow):
         self.bench = None
         self.svc = {}
         self.svc_error = ''
+        self.bench_err = ''            # SSH는 되는데 검사 서버(HTTP)에 닿지 못한 이유
         self.install_err = ''          # last failed install (inspection mode shows it on step 1 and offers the button again)
         self.last_err = ''
         self.state = None
@@ -1158,6 +1159,7 @@ class App(QMainWindow):
             self.svc = {}
             self.svc_error = ''
             self.install_err = ''
+            self.bench_err = ''
             self.clone = {}
             self.clone_easy = self.clone_lost = False
             self.can = {}
@@ -1195,7 +1197,7 @@ class App(QMainWindow):
                     session=bool(s.get('session')), live=live, state=st, dec=core.decode_state(st) if st else None, can=self.can or {},
                     clone=self.clone, clone_lost=self.clone_lost,
                     can_running=bool(self.can and self.can.get('running')) or self.can_starting, can_error=self.can_err, bench=self.live(need_stm=False), motor_error=self.start_err,
-                    pi_error=self._pi_error(), ip=self.ip.text().strip(),
+                    pi_error=self._pi_error(), bench_error=self.bench_err, ip=self.ip.text().strip(),
                     registered=self.registered_ids(), hostname=s.get('hostname', ''), autosave=self.e_autosave.isChecked(),
                     busy=bool(self.busy_svc or self.connecting or getattr(self, 'searching', False)), searching=bool(getattr(self, 'searching', False)))
 
@@ -1226,7 +1228,7 @@ class App(QMainWindow):
         if not self.ssh or self.connecting:
             return False
         err = self.svc_error.lstrip('!')
-        if err and ('서비스 키' in err or self.install_err):
+        if err and ('서비스 키' in err or '검사 프로그램이 없거나' in err or self.install_err):
             return True
         s = self.svc or {}
         return bool(s) and s.get('service_revision') != core.REVISION and not s.get('session')
@@ -1676,10 +1678,14 @@ class App(QMainWindow):
         core.save_settings(ip=host)
         self.can = None
         self.can_err = ''
-        if self.ssh:
-            self.ssh.close()
+        old = self.ssh
+        if old:
+            old.close()
         self.ssh = core.Ssh(host, self.ask_trust)
+        if old and not other:                  # 키를 거절하는 Pi: 같은 장비에 다시 연결할 때 재설치를 시키지 않는다
+            self.ssh.password = old.password
         self.bench = None
+        self.bench_err = ''
         self.state = None
         self.svc = {}
         self.svc_error = ''
@@ -1782,6 +1788,9 @@ class App(QMainWindow):
                     if base != 'status':
                         self.post('note', {'enter': f'검사 시작 중… (보드 {"자동 감지" if action == "enter" else action[6:]})', 'restore': '운영 복구 중…'}[base])
                     res = ssh.service(action)
+                bench = self.bench
+                if res.get('token') and (bench is None or bench.token != res['token'] or not self.live(need_stm=False)):
+                    res['bench_host'] = core.find_bench_host(ssh.host, ssh.peer, res.get('ipv4'))
                 self.post('svc', ssh, base, res, None)
             except Exception as e:
                 self.post('svc', ssh, base, None, e)
@@ -1839,12 +1848,17 @@ class App(QMainWindow):
                 self.note('운영 복구 완료')
             elif action == 'install':
                 self.note('설치 완료')
+                if self.svc.get('key_note'):
+                    self.note('Pi가 서비스 키를 거절해 비밀번호로 연결했습니다. 프로그램을 다시 켜면 [설치 / 업데이트]를 한 번 더 눌러야 합니다. 이유: ' + self.svc['key_note'])
         token = self.svc.get('token')
-        if token and (self.bench is None or self.bench.token != token):
-            host = core.pick_bench_host(ssh.host, self.svc.get('ipv4'))
+        if token and 'bench_host' in self.svc:
+            host = self.svc['bench_host']
             if host is None:
-                self.note('Pi의 IPv4 주소를 찾지 못해 검사 서버에 연결할 수 없습니다. Pi 네트워크를 확인하세요')
+                if not self.bench_err:
+                    self.bench_err = 'PC에서 Pi의 검사 서버에 연결하지 못했습니다.\n[운영 복구] 후 [설치 / 업데이트]를 누르세요'
+                    self.note(self.bench_err.replace('\n', ' '))
                 return
+            self.bench_err = ''
             if self.bench is None or self.bench.token != token or self.bench.host != host:
                 self.bench = core.Bench(host, token)
         elif not token and self.bench is not None and not self.svc.get('session'):
@@ -2280,6 +2294,7 @@ class App(QMainWindow):
             bench, res, err = p
             if bench is self.bench and err is None:
                 self.state, self.state_t = res, time.monotonic()
+                self.bench_err = ''
                 if res.get('ok') and res.get('seq') != self.last_seq and res.get('regs') and res.get('board') != '1.3':
                     self.last_seq = res.get('seq')
                     self.graph.add(time.monotonic(), int(res['regs'][20]))

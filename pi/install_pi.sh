@@ -22,15 +22,20 @@ install -m 0644 -o root -g root dsmc-bench.service /etc/systemd/system/dsmc-benc
 printf '%s\n' 'pi ALL=(root) NOPASSWD: /usr/local/sbin/dsmc-service-control status, /usr/local/sbin/dsmc-service-control enter, /usr/local/sbin/dsmc-service-control enter-1.3, /usr/local/sbin/dsmc-service-control enter-1.8, /usr/local/sbin/dsmc-service-control restore, /usr/local/sbin/dsmc-service-control clone-scan, /usr/local/sbin/dsmc-service-control clone-status, /usr/local/sbin/dsmc-service-control clone-cancel, /usr/local/sbin/dsmc-service-control clone-start-sda, /usr/local/sbin/dsmc-service-control clone-start-sdb, /usr/local/sbin/dsmc-service-control clone-start-sdc, /usr/local/sbin/dsmc-service-control clone-start-sdd' > /etc/sudoers.d/dsmc-bench.tmp
 chmod 440 /etc/sudoers.d/dsmc-bench.tmp
 visudo -cf /etc/sudoers.d/dsmc-bench.tmp >/dev/null
-mv /etc/sudoers.d/dsmc-bench.tmp /etc/sudoers.d/dsmc-bench
+# sudo uses the last matching rule: a later file such as "pi" with a password rule must not override this one.
+mv /etc/sudoers.d/dsmc-bench.tmp /etc/sudoers.d/zz-dsmc-bench
+rm -f /etc/sudoers.d/dsmc-bench
+# sshd reads the key from the home folder in passwd, which is not /home/pi on every Pi.
+home=$(getent passwd pi | cut -d: -f6)
 # sshd (StrictModes) refuses every key while the home folder is writable by others or owned by a third user.
-case "$(stat -c %U /home/pi)" in pi|root) ;; *) chown pi /home/pi ;; esac
-chmod go-w /home/pi
+case "$(stat -c %U "$home")" in pi|root) ;; *) chown pi "$home" || true ;; esac
+chmod go-w "$home" || true
 # Append dedicated restricted key as pi (do not modify existing keys).
-sudo -u pi mkdir -p /home/pi/.ssh
-sudo -u pi chmod 700 /home/pi/.ssh
 line="restrict,command=\"/usr/local/bin/dsmc-service-ssh\" $type $key M3SEN-DSMC-service"
-sudo -u pi sh -c 'umask 077; touch /home/pi/.ssh/authorized_keys; chmod 600 /home/pi/.ssh/authorized_keys; grep -qxF "$1" /home/pi/.ssh/authorized_keys || { [ -z "$(tail -c1 /home/pi/.ssh/authorized_keys)" ] || echo >> /home/pi/.ssh/authorized_keys; printf "%s\n" "$1" >> /home/pi/.ssh/authorized_keys; }' sh "$line"
+# Files made with sudo would keep pi from adding its key.
+for f in "$home/.ssh" "$home/.ssh/authorized_keys"; do [ ! -e "$f" ] || chown -h pi "$f" || true; done
+# A failure here is not fatal: the PC tool then keeps using the password connection.
+sudo -u pi sh -c 'umask 077; cd "$2" && mkdir -p .ssh && chmod 700 .ssh && touch .ssh/authorized_keys && chmod 600 .ssh/authorized_keys || exit 1; grep -qxF "$1" .ssh/authorized_keys || { [ -z "$(tail -c1 .ssh/authorized_keys)" ] || echo >> .ssh/authorized_keys; printf "%s\n" "$1" >> .ssh/authorized_keys; }' sh "$line" "$home" || echo "service key not registered in $home/.ssh"
 systemctl daemon-reload
 # Do not enable the bench server on boot or stop existing PM2 processes during installation.
 echo 'Installed. Existing PM2 services unchanged.'

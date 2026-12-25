@@ -139,4 +139,19 @@ try:
 finally:
     p.terminate()
     p.wait(10)
+
+# ---- default address: IPv4 clients must get in whether or not the Pi has IPv6 ----
+sys.path.insert(0, str(ROOT / 'pi'))
+import dsmc_web as web
+from http.server import BaseHTTPRequestHandler
+class Hi(BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'{}')
+    def log_message(self, *a): pass
+srv = web.make_server('::', 0, Hi)
+import threading
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+check('default listen address answers on 127.0.0.1 (' + type(srv).__name__ + ')', core.Bench('127.0.0.1', '', port=srv.server_address[1]).state() == {})
+srv.shutdown(); srv.server_close()
+allow = lambda a: web.Server6.verify_request(None, None, (a, 1, 0, 0))
+check('IPv6 server: cable / IPv4 clients only, no global IPv6', all(map(allow, ('::ffff:127.0.0.1', '::ffff:192.168.0.5', 'fe80::1%eth0', '::1'))) and not allow('2001:db8::1'))
 print(f'\nALL {ok} PASS')

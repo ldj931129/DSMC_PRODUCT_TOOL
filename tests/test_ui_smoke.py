@@ -155,6 +155,8 @@ try:
 
     class FakeSsh:
         host = '127.0.0.1'
+        peer = ''
+        password = None
         session = False
         actions = []
         board = '1.8'
@@ -687,10 +689,20 @@ try:
     fb = link(); fb.busy = True; pump(.4); app.ip.setText('10.0.0.9'); FakeBench.sent.clear(); app.connect_pi()
     check('connect to another Pi: motor stopped before the question', FakeBench.sent[:1] == ['stop'] and not fb.busy)
     del app.ask
+    # 연결: 비밀번호로 붙은 Pi, 검사 서버 주소
+    b0 = link(); app.ip.setText(app.ssh.host); app.ssh.password = 'pw'; app.connect_pi()
+    check('reconnect to the same Pi keeps the password login', app.ssh.password == 'pw')
+    app.busy_svc = None; app.ip.setText('10.0.0.10'); app.ask = lambda *a, **k: True; app.connect_pi(); del app.ask
+    check('another Pi never gets the old password', app.ssh.host == '10.0.0.10' and app.ssh.password is None)
+    up = dict(ok=True, session=True, token='a' * 48, service_revision=core.REVISION)
+    app._on_svc(app.ssh, 'status', dict(up, bench_host=None), None)
+    check('Pi reached but not its test server -> says so', app.bench is None and '검사 서버' in app._easy_ctx()['bench_error'])
+    app._on_svc(app.ssh, 'status', dict(up, bench_host='fe80::7%12'), None)
+    check('test server found over IPv6', app.bench is not None and app.bench.host == 'fe80::7%12' and not app.bench_err)
     app.next_flow = 'restore'; app._easy_refresh()
     check('restore running: 이전/다시/다시 검사 off', not app.e_prev.isEnabled() and not app.e_retry.isEnabled() and not app.e_restart.isEnabled()); app.next_flow = None
     app.svc_q = _q; app.svc = {}; app.ssh = None; app.bench = None; app.run_id = None
-    ev = types.SimpleNamespace(accepted=None, accept=lambda: setattr(ev, 'accepted', True), ignore=lambda: setattr(ev, 'accepted', False))
+    app.svc_error = ''; ev = types.SimpleNamespace(accepted=None, accept=lambda: setattr(ev, 'accepted', True), ignore=lambda: setattr(ev, 'accepted', False))
     app.closeEvent(ev)
     check('closed cleanly', ev.accepted is True and app.alive is False)
 finally:

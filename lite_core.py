@@ -28,8 +28,9 @@ class KeyRejected(RuntimeError):
 
 
 # Read-only: why did sshd refuse the key right after the install? (runs as root on the Pi)
-KEY_DIAG = """ls -ld /home/pi /home/pi/.ssh /home/pi/.ssh/authorized_keys
-/usr/sbin/sshd -T -C user=pi,host=localhost,addr=127.0.0.1 | grep -Ei '^(pubkeyauthentication|authorizedkeysfile) '
+KEY_DIAG = """getent passwd pi
+ls -ld ~pi ~pi/.ssh ~pi/.ssh/authorized_keys
+/usr/sbin/sshd -T -C user=pi,host=localhost,addr=127.0.0.1 | grep -Ei '^(pubkeyauthentication|authorizedkeysfile|authenticationmethods) '
 journalctl -t sshd -t sshd-session --since -60s -n 8 --no-pager -o cat"""
 
 
@@ -43,6 +44,9 @@ def key_reject_reason(diag):
     m = re.search(r'^authorizedkeysfile (.+)', diag, re.M | re.I)
     if m and '.ssh/authorized_keys' not in m[1]:
         return 'Pi의 SSH가 다른 키 파일을 봄 (AuthorizedKeysFile ' + m[1].strip() + ')'
+    m = re.search(r'^authenticationmethods (?!any)(.+)', diag, re.M | re.I)
+    if m:
+        return 'Pi의 SSH 설정이 접속 방법을 제한함 (AuthenticationMethods ' + m[1].strip() + ')'
     return '원인을 찾지 못했습니다. 아래 기록을 개발자에게 보내 주세요'
 
 
@@ -137,7 +141,11 @@ def ensure_key():
     from cryptography.hazmat.primitives import serialization as S
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     if key.is_file():   # never overwrite a private key that may already be authorised on boards
-        k = S.load_ssh_private_key(key.read_bytes(), password=None)
+        try:
+            k = S.load_ssh_private_key(key.read_bytes(), password=None)
+        except (ValueError, TypeError):     # 저장 중 전원이 나가 깨진 파일: 옆으로 치우고 새로 만든다
+            os.replace(key, str(key) + '.bad')
+            return ensure_key()
         blob = k.public_key().public_bytes(S.Encoding.OpenSSH, S.PublicFormat.OpenSSH)
         # a .pub that belongs to another key would install fine and then be refused forever
         if not pub.is_file() or pub.read_bytes().split()[:2] != blob.split():
@@ -160,6 +168,8 @@ class Ssh:
         self.host = check_ip(host)
         self.ask_trust = ask_trust          # ask_trust(host, kind 'new'|'changed', new_fp, old_fp) -> bool
         self.client = None
+        self.peer = ''                      # 실제로 접속된 주소 (이름으로 접속했을 때 검사 서버 주소를 고르는 데 씀)
+        self.password = None                # Pi가 서비스 키를 거절할 때만 씀. 메모리에만 두고 저장하지 않는다
         self.auto_trusted = False
 
     # ---- connection ----
@@ -168,7 +178,15 @@ class Ssh:
         known = app_dir() / 'known_hosts'
         c = paramiko.SSHClient()
         if known.exists():
-            c.load_host_keys(str(known))
+            try:
+                c.load_host_keys(str(known))
+            except OSError:
+                pass
+            except Exception:               # 깨진 줄 하나 때문에 모든 Pi 접속이 막히지 않게 치운다. 장비 승인은 다시 묻는다
+                try:
+                    os.replace(known, str(known) + '.bad')
+                except OSError:
+                    pass
         outer = self
 
         class Policy(paramiko.MissingHostKeyPolicy):
@@ -180,7 +198,10 @@ class Ssh:
                 elif not outer.ask_trust(outer.host, 'new', fingerprint(key), None):
                     raise UserCancelled('호스트 키를 승인하지 않아 연결을 중단했습니다.')
                 client.get_host_keys().add(hostname, key.get_name(), key)
-                client.save_host_keys(str(known))
+                try:
+                    client.save_host_keys(str(known))
+                except OSError:                       # 저장만 못 했을 뿐 승인은 받았다
+                    pass
 
         c.set_missing_host_key_policy(Policy())
         return c
@@ -204,7 +225,10 @@ class Ssh:
             key, _ = key_paths()
             if not key.is_file():
                 raise RuntimeError('이 PC에 서비스 키가 없습니다. [설치 / 업데이트]를 먼저 누르세요.')
-            kw['pkey'] = paramiko.Ed25519Key.from_private_key_file(str(key))
+            try:
+                kw['pkey'] = paramiko.Ed25519Key.from_private_key_file(str(key))
+            except Exception:
+                raise KeyRejected('이 PC의 서비스 키 파일을 읽지 못했습니다. [설치 / 업데이트]를 누르세요.') from None
         else:
             kw['password'] = password
         replaced = False
@@ -212,6 +236,10 @@ class Ssh:
             c = self._new_client()
             try:
                 c.connect(self.host, **kw)
+                t = c.get_transport()
+                t.set_keepalive(5)            # LAN 선이 빠진 연결을 계속 살아 있다고 믿지 않게
+                a = t.getpeername()
+                self.peer = a[0] + (f'%{a[3]}' if ':' in a[0] and '%' not in a[0] and len(a) > 3 and a[3] else '')
                 return c
             except paramiko.BadHostKeyException as e:
                 c.close()
@@ -221,9 +249,16 @@ class Ssh:
                     raise UserCancelled('변경된 호스트 키를 승인하지 않아 연결을 중단했습니다.') from None
                 self._replace_host_key(self.host, e.key)
                 replaced = True
-            except paramiko.AuthenticationException:
+            except paramiko.AuthenticationException as e:
                 c.close()
+                if re.search('timeout|transport|EOF', str(e)):      # 인증 도중 끊긴 것이지 키나 비밀번호가 틀린 것은 아니다
+                    raise RuntimeError(f'SSH 연결 실패 ({self.host}:22): {type(e).__name__} {e}') from None
                 if password is None:
+                    raise KeyRejected('서비스 키 인증 실패: 이 Pi에 검사 프로그램이 아직 없습니다. [설치 / 업데이트]를 누르세요.') from None
+                if isinstance(e, paramiko.BadAuthenticationType):
+                    raise RuntimeError('Pi의 SSH 설정이 비밀번호 접속을 막아 설치할 수 없습니다. Pi에서 PasswordAuthentication을 yes로 바꾸세요.') from None
+                if self.password is not None:       # 비밀번호로 쓰던 연결: 그사이 다른 Pi로 바뀌었다
+                    self.password = None
                     raise KeyRejected('서비스 키 인증 실패: 이 Pi에 검사 프로그램이 아직 없습니다. [설치 / 업데이트]를 누르세요.') from None
                 raise RuntimeError('Pi 비밀번호 인증 실패') from None
             except UserCancelled:
@@ -256,9 +291,11 @@ class Ssh:
         for attempt in ((1, 2) if action in ('status', 'clone-scan', 'clone-status') else (1,)):
             if not self._alive():
                 self.close()
-                self.client = self.connect()
+                self.client = self.connect(self.password)
+            # 비밀번호 접속에는 키의 고정 명령이 없으므로 설치 때 허용한 같은 명령을 직접 부른다
+            command = action if self.password is None else 'sudo -n /usr/local/sbin/dsmc-service-control ' + action
             try:
-                _, out, err = self.client.exec_command(action, timeout=timeout)
+                _, out, err = self.client.exec_command(command, timeout=timeout)
                 text = out.read().decode('utf-8', 'replace').strip()
                 etext = err.read().decode('utf-8', 'replace').strip()
                 break
@@ -269,6 +306,8 @@ class Ssh:
                 if attempt == 2:
                     raise
         if not text:
+            if re.search(r"not found|No such file|password is required|can't open file|ModuleNotFoundError", etext):
+                raise KeyRejected('Pi의 검사 프로그램이 없거나 깨졌습니다. [설치 / 업데이트]를 누르세요. ' + etext[-200:])
             raise RuntimeError('Pi 응답 없음' + (': ' + etext[-300:] if etext else ''))
         try:
             return json.loads(text.splitlines()[-1])
@@ -282,7 +321,12 @@ class Ssh:
         progress(5, '서비스 키 준비')
         _, pub = ensure_key()
         progress(10, f'SSH 접속 {self.host} (비밀번호 인증)')
-        c = self.connect(password=password)
+        old, self.password = self.password, None
+        try:
+            c = self.connect(password=password)
+        finally:                            # 설치를 못 해도 쓰던 비밀번호 연결은 그대로 쓸 수 있게
+            self.password = old
+        key_note = ''
         stage = None
 
         def run(command, secret=None, timeout=90):
@@ -312,8 +356,8 @@ class Ssh:
             code, _, _ = run('test ! -e /run/dsmc-bench-session.json && ! systemctl is-active --quiet dsmc-bench.service', timeout=10)
             if code:
                 raise RuntimeError('이 Pi는 아직 검사 상태입니다. 먼저 [운영 복구]를 누르세요.')
-            code, out, _ = run('mktemp -d /home/pi/dsmc-lite-install.XXXXXXXX', timeout=10)
-            if code or not re.fullmatch(r'/home/pi/dsmc-lite-install\.[A-Za-z0-9]{8}', out):
+            code, out, _ = run('mktemp -d /tmp/dsmc-lite-install.XXXXXXXX', timeout=10)
+            if code or not re.fullmatch(r'/tmp/dsmc-lite-install\.[A-Za-z0-9]{8}', out):
                 raise RuntimeError('설치 임시 폴더 생성 실패')
             stage = out
             files = list(PI_FILES) + ['service_key.pub']
@@ -329,6 +373,7 @@ class Ssh:
                 raise RuntimeError('Pi 설치 실패: ' + (out + ' ' + err).replace(password, '***')[-500:])
             progress(90, '설치 확인 (서비스 키 인증)')
             self.close()
+            self.password = None                # 키를 먼저 다시 써 본다
             for attempt in range(3):          # a status pass from another window may still hold the Pi lock
                 try:
                     s = self.service('status')
@@ -338,7 +383,13 @@ class Ssh:
                         diag = (out + '\n' + err).replace(password, '***').strip()
                     except Exception as e:
                         diag = f'Pi 기록 조회 실패 ({type(e).__name__})'
-                    raise RuntimeError('파일 설치는 됐지만 서비스 키 인증 실패: ' + key_reject_reason(diag) + '\n\n' + diag[-900:]) from None
+                    key_note = key_reject_reason(diag) + '\n\n' + diag[-900:]
+                    self.password = password       # 비밀번호 접속은 되므로 이 연결은 비밀번호로 쓴다
+                    try:
+                        s = self.service('status')
+                    except Exception as e:
+                        self.password = None
+                        raise RuntimeError('파일 설치는 됐지만 서비스 키 인증 실패: ' + key_note + '\n' + str(e)) from None
                 if s.get('ok') or ('Resource temporarily' not in str(s.get('error')) and '진행 중' not in str(s.get('error'))):
                     break
                 time.sleep(3)
@@ -351,6 +402,8 @@ class Ssh:
             c.close()
         if not s.get('ok'):
             raise RuntimeError('설치 후 상태 확인 실패: ' + str(s.get('error')))
+        if key_note:
+            s['key_note'] = key_note
         progress(100, '설치 완료')
         return s
 
@@ -364,11 +417,11 @@ _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class Bench:
-    """HTTP client for the Pi bench server (IPv4). Stateless: safe to use from several threads."""
+    """HTTP client for the Pi bench server. Stateless: safe to use from several threads."""
 
     def __init__(self, host, token, port=HTTP_PORT):
         self.host = check_ip(host)
-        self.base = f'http://{self.host}:{port}'
+        self.base = 'http://' + (f'[{self.host.replace("%", "%25")}]' if ':' in self.host else self.host) + f':{port}'
         self.token = token
 
     def _req(self, path, body=None, timeout=1.5):
@@ -715,10 +768,14 @@ def local_ipv4():
 
 
 def ssh_banner(host, timeout=.6):
+    """SSH 첫 줄. 22번 포트가 닫혔으면 None, 열렸는데 대답이 늦으면 '' (바쁜 Pi를 놓치지 않는다)."""
     try:
         with socket.create_connection((host, 22), timeout=timeout) as sk:
-            sk.settimeout(timeout)
-            return sk.recv(80).decode('ascii', 'replace').strip()
+            sk.settimeout(1.5)
+            try:
+                return sk.recv(80).decode('ascii', 'replace').strip()
+            except OSError:
+                return ''
     except OSError:
         return None
 
@@ -741,22 +798,11 @@ def resolve_names(names, timeout=3.0):
     return dict(found)
 
 
-def scan_hosts(hosts, timeout=.3, workers=96):
+def scan_hosts(hosts, timeout=.6, workers=96):
     """TCP 22 sweep -> {host: banner} for hosts that answer."""
     out = {}
-
-    def probe(h):
-        try:
-            with socket.create_connection((h, 22), timeout=timeout) as sk:
-                sk.settimeout(.6)
-                try:
-                    return h, sk.recv(80).decode('ascii', 'replace').strip()
-                except OSError:
-                    return h, ''
-        except OSError:
-            return h, None
     with concurrent.futures.ThreadPoolExecutor(workers) as ex:
-        for h, banner in ex.map(probe, hosts):
+        for h, banner in zip(hosts, ex.map(lambda h: ssh_banner(h, timeout), hosts)):
             if banner is not None:
                 out[h] = banner
     return out
@@ -780,15 +826,12 @@ def discover(progress=lambda pct, msg: None, names=KNOWN_NAMES, deep=True, cmd=_
     win = os.name == 'nt'
     if win:
         progress(20, 'IPv6 링크로컬 이웃 찾기 (1:1 직결용)')
-        for idx in parse_ipv6_interfaces(cmd(['netsh', 'interface', 'ipv6', 'show', 'interfaces'])):
-            cmd(['ping', '-n', '1', '-w', '400', f'ff02::1%{idx}'], timeout=3)
+        with concurrent.futures.ThreadPoolExecutor(8) as ex:      # 두 번 물어 한 번 놓친 응답을 메운다
+            list(ex.map(lambda idx: cmd(['ping', '-n', '2', '-w', '400', f'ff02::1%{idx}'], timeout=4),
+                        parse_ipv6_interfaces(cmd(['netsh', 'interface', 'ipv6', 'show', 'interfaces']))))
         for addr, mac in parse_ipv6_neighbors(cmd(['netsh', 'interface', 'ipv6', 'show', 'neighbors'])):
             if is_pi_mac(mac):
                 add(addr, 'IPv6(공유기 없이 가능)', mac=mac)
-    progress(35, 'ARP 표 확인')
-    for ip, mac in parse_arp(cmd(['arp', '-a'])):
-        if is_pi_mac(mac) or ip.startswith('169.254.'):
-            add(ip, 'ARP', mac=mac)
     local = local_ipv4() if local is None else local
     if deep:
         nets = sorted({'.'.join(ip.split('.')[:3]) for ip in local if not ip.startswith('169.254.')})
@@ -797,10 +840,13 @@ def discover(progress=lambda pct, msg: None, names=KNOWN_NAMES, deep=True, cmd=_
             progress(50, f'같은 네트워크 SSH 검색 ({", ".join(n + ".x" for n in nets)})')
             for h, banner in scan_hosts(hosts).items():
                 add(h, 'SSH 검색', banner=banner)
+    progress(80, 'ARP 표 확인')      # SSH 검색 뒤에 읽어야 방금 처음 만난 Pi의 MAC도 들어 있다
+    for ip, mac in parse_arp(cmd(['arp', '-a'])):
+        if is_pi_mac(mac) or ip.startswith('169.254.'):
+            add(ip, 'ARP', mac=mac)
     progress(85, 'SSH 응답 확인')
-    for d in list(found.values()):
-        if d['banner'] is None:
-            d['banner'] = ssh_banner(d['host'])
+    for h, banner in scan_hosts([d['host'] for d in found.values() if d['banner'] is None], timeout=1.5).items():
+        found[h]['banner'] = banner
     # one line per device: an IPv6 link-local entry with the same MAC as an IPv4 entry is the same Pi
     by_mac = {d['mac']: d for d in found.values() if d['mac'] and ':' not in d['host'] and d['banner'] is not None}
     for d in list(found.values()):
@@ -932,6 +978,21 @@ def pick_bench_host(ssh_host, pi_ipv4, local=None):
     return addrs[0] if addrs else None
 
 
+def find_bench_host(ssh_host, peer, pi_ipv4, port=HTTP_PORT):
+    """검사 서버 주소. SSH가 IPv4로 붙었으면 그 주소, 아니면 PC에서 실제로 열리는 주소 (Pi에 IPv4가 없으면 IPv6). 없으면 None."""
+    for h in (peer, ssh_host):
+        if h and is_ipv4(h):
+            return h
+    hosts = [pick_bench_host(ssh_host, pi_ipv4)] + [a.get('ip') for a in (pi_ipv4 or [])] + [h for h in (peer, ssh_host) if h.lower().startswith('fe80:')]   # 서버는 링크로컬 IPv6만 받는다
+    for h in dict.fromkeys(h for h in hosts if h):
+        try:
+            socket.create_connection((h, port), timeout=1).close()
+            return h
+        except OSError:
+            pass
+    return None
+
+
 # ---------------- motor status in plain words ----------------
 SENSOR_KO = {'ZERO': '원점', 'START': '시작위치', 'END': '끝위치'}
 REASONS = [   # (pattern in Pi message, title, level)  level: info / stop / alarm
@@ -993,7 +1054,7 @@ KO_ERRORS = [(re.compile(p, re.I), ko) for p, ko in (
     (r'Max 2048 requests per run', '한 번에 너무 많이 보냅니다. ID 범위나 반복 횟수를 줄이세요.'),
     (r'invalid literal for int[^\n]*', 'CAN 설정 칸에는 숫자만 넣으세요.'),
     # 연결
-    (r'SSH 연결 실패 \((\S+?):22\): (?:NoValidConnectionsError|TimeoutError|timeout|ConnectionRefusedError|gaierror|OSError)[^\n]*', r'Pi(\1)에 연결하지 못했습니다. Pi 전원과 LAN 선, IP를 확인하세요.'),
+    (r'SSH 연결 실패 \((\S+?):22\): [^\n]*', r'Pi(\1)에 연결하지 못했습니다. Pi 전원과 LAN 선, IP를 확인하세요.'),
     (r'(?<=검사 서버 통신 실패: )(timed out|\[(WinError|Errno) \d+\][^\n]*)', 'Pi에서 응답이 없습니다. Pi 전원과 LAN 선을 확인하세요.'),
     (r'\[설치/업데이트\]( 다시)? 실행', r'[설치 / 업데이트]를\1 누르세요'),
 )]

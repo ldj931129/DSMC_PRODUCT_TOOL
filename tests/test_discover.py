@@ -64,6 +64,7 @@ check('IPv6 neighbours with %scope, multicast dropped', nb == [('fe80::1a2b:3c4d
 
 # discover() with injected commands (no network): ARP Pi on link-local, no subnet scan
 core.resolve_names = lambda names, timeout=3.0: {}
+_banner = core.ssh_banner
 core.ssh_banner = lambda host, timeout=.6: 'SSH-2.0-OpenSSH_8.4p1 Raspbian-5+deb11u3' if host.startswith(('169.254.33.7', '192.168.0.82')) else None
 fake = lambda args, timeout=6: ARP_KO if args[0] == 'arp' else ''
 res = core.discover(cmd=fake, local=['169.254.10.2'], deep=False)
@@ -88,6 +89,23 @@ check('candidate description readable', 'Raspberry Pi' in core.describe_candidat
 check('bench host: IPv4 SSH host used as is', core.pick_bench_host('192.168.0.82', [], local=[]) == '192.168.0.82')
 check('bench host: IPv6 / name SSH -> Pi IPv4 on a PC subnet', core.pick_bench_host('dsmcMP2.local', [{'ip': '10.0.0.5'}, {'ip': '169.254.33.7'}], local=['169.254.10.2']) == '169.254.33.7')
 check('bench host: none when Pi has no IPv4', core.pick_bench_host('fe80::1%12', [], local=['169.254.10.2']) is None)
+# 64-bit Raspberry Pi OS says "Debian", and its MAC is in the ARP table only after the SSH sweep touched it
+seen = []
+core.ssh_banner = lambda host, timeout=.6: (seen.append(host), 'SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3' if host == '192.168.0.82' else None)[1]
+res4 = core.discover(cmd=lambda args, timeout=6: ARP_KO if args[0] == 'arp' and '192.168.0.82' in seen else '', local=['192.168.0.15'])
+check('64-bit Pi OS met for the first time is recognised as a Pi', [(d['host'], d['pi']) for d in res4] == [('192.168.0.82', True)])
+import socket
+srv = socket.create_server(('127.0.0.1', 0)); _cc = socket.create_connection
+socket.create_connection = lambda a, timeout=None: _cc(srv.getsockname(), timeout)
+check('open port 22 but slow banner: still listed', _banner('x') == '')
+port = srv.getsockname()[1]; socket.create_connection = _cc
+check('bench host: IPv4 SSH address wins without probing', core.find_bench_host('dsmcMP2.local', '10.1.2.3', [{'ip': '10.0.0.5'}], port=1) == '10.1.2.3')
+socket.create_connection = lambda a, timeout=None: _cc(('127.0.0.1', port), timeout) if a[0] == 'fe80::7%12' else (_ for _ in ()).throw(OSError())
+check('bench host: Pi without a reachable IPv4 -> IPv6 of the SSH connection', core.find_bench_host('fe80::7%12', '', [{'ip': '10.0.0.5'}]) == 'fe80::7%12')
+socket.create_connection = lambda a, timeout=None: (_ for _ in ()).throw(OSError())
+check('bench host: nothing answers, or only a global IPv6 the server refuses -> None', core.find_bench_host('x.local', '2001:db8::1', []) is None and core.find_bench_host('fe80::7%12', '', []) is None)
+socket.create_connection = _cc
+check('bench URL with an IPv6 scope', core.Bench('fe80::7%12', 't').base == 'http://[fe80::7%2512]:8080')
 def rejected(x):
     try:
         core.check_ip(x)

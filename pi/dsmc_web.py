@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """DSMC WEB V3.9 (PCB V1.3/V1.8). Read-only default; opt-in experimental bench motor commands."""
-import argparse, csv, datetime, json, os, pathlib, threading, time, signal
+import argparse, csv, datetime, json, os, pathlib, socket, socketserver, threading, time, signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dsmc_can import Jobs
 from token_store import server_token
@@ -10,8 +10,23 @@ from env_sensor import EnvSensor
 
 HTML = r'''<!doctype html><html lang="ko"><meta charset="utf-8"><title>DSMC V3.9 (PCB V1.3/V1.8) Monitor</title><style>body{font:16px system-ui;background:#eef2f7;color:#17263c;max-width:950px;margin:40px auto}section{background:white;padding:20px;border-radius:12px;margin:12px}pre{white-space:pre-wrap}b{font-size:20px}</style><h1>DSMC V3.9 (PCB V1.3/V1.8) · 실시간 모니터</h1><p>브라우저는 조회 전용. 모터 제어는 Windows GUI에서만 가능합니다.</p><section><b id="status">연결 중</b><pre id="data"></pre></section><section><a href="/log.csv">통신 CSV 다운로드</a></section><script>async function poll(){try{let s=await (await fetch('/api/state',{cache:'no-store'})).json();let ok=s.ok&&s.age<3;document.getElementById('status').textContent=(s.demo?'DEMO | ':'')+(ok?'ONLINE':'OFFLINE');document.getElementById('data').textContent=ok?['FW ID: '+(s.identity?.[2]||'—'),...Object.entries(s.bitNames).map(([n,k])=>k+' : '+((s.coils>>>Number(n))&1?'HIGH':'LOW')),...s.regs.map((v,i)=>'R'+String(i).padStart(2,'0')+' = '+v),'Motor: '+s.motor.message].join('\n'):'실시간 값 없음';}catch(e){document.getElementById('status').textContent='OFFLINE';document.getElementById('data').textContent='';}setTimeout(poll,300)}poll()</script></html>'''
 
+class Server6(ThreadingHTTPServer):
+    """IPv4 and IPv6 on one port: with a direct cable the Pi may have no IPv4 address at all."""
+    address_family=socket.AF_INET6
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,0)
+        socketserver.TCPServer.server_bind(self)          # HTTPServer.server_bind would do a slow DNS lookup of '::'
+        self.server_name,self.server_port='dsmc',self.server_address[1]
+    def verify_request(self,request,client_address):
+        return client_address[0].lower().startswith(('::ffff:','fe80:')) or client_address[0]=='::1'   # never the internet over a global IPv6 address
+def make_server(listen,port,handler):
+    if listen=='::':
+        try:return Server6((listen,port),handler)
+        except OSError:listen='0.0.0.0'                   # IPv6 disabled on this Pi
+    return ThreadingHTTPServer((listen,port),handler)
+
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('--board',choices=sorted(BOARD_INFO),default='1.8'); p.add_argument('--port',default=None); p.add_argument('--baud',type=int,default=115200); p.add_argument('--id',type=int,default=1); p.add_argument('--listen',default='0.0.0.0'); p.add_argument('--http-port',type=int,default=8080); p.add_argument('--demo',action='store_true'); p.add_argument('--enable-motor',action='store_true'); p.add_argument('--enable-aux',action='store_true'); p.add_argument('--enable-rpi-reset',action='store_true'); p.add_argument('--log-dir',default=str(pathlib.Path(__file__).resolve().parent/'logs')); p.add_argument('--token-file',default=None,help='Persistent token file; default /var/lib/dsmc-bench/control.token for real hardware'); a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument('--board',choices=sorted(BOARD_INFO),default='1.8'); p.add_argument('--port',default=None); p.add_argument('--baud',type=int,default=115200); p.add_argument('--id',type=int,default=1); p.add_argument('--listen',default='::'); p.add_argument('--http-port',type=int,default=8080); p.add_argument('--demo',action='store_true'); p.add_argument('--enable-motor',action='store_true'); p.add_argument('--enable-aux',action='store_true'); p.add_argument('--enable-rpi-reset',action='store_true'); p.add_argument('--log-dir',default=str(pathlib.Path(__file__).resolve().parent/'logs')); p.add_argument('--token-file',default=None,help='Persistent token file; default /var/lib/dsmc-bench/control.token for real hardware'); a=p.parse_args()
     if not 1<=a.id<=247: p.error('invalid slave ID')
     info=BOARD_INFO[a.board]; a.port=a.port or info['port']
     if not a.demo and os.geteuid()!=0: p.error('sudo required to check UART owners')
@@ -80,7 +95,7 @@ def main():
                 if not 0<=n<=8192:raise ValueError('Invalid request length')
                 body=json.loads(self.rfile.read(n) or b'{}')
                 if self.path=='/api/service/quiesce':
-                    if self.client_address[0]!='127.0.0.1':raise ValueError('Local helper only')
+                    if self.client_address[0] not in ('127.0.0.1','::ffff:127.0.0.1'):raise ValueError('Local helper only')
                     with gate:
                         with lock:
                             fresh=state['ok'] and time.monotonic()-last[0]<2
@@ -128,7 +143,7 @@ def main():
         def log_message(self,*args): pass
     server=None; thread=None
     try:
-        server=ThreadingHTTPServer((a.listen,a.http_port),Handler);thread=threading.Thread(target=worker,daemon=True);thread.start();print(f'DSMC WEB V3.9 (PCB V1.3/V1.8) | {"DEMO" if a.demo else "UART / CAN BENCH DIAGNOSTIC"} | http://{a.listen}:{a.http_port}\nCSV: {path}\nCtrl+C to exit',flush=True);server.serve_forever()
+        server=make_server(a.listen,a.http_port,Handler);thread=threading.Thread(target=worker,daemon=True);thread.start();print(f'DSMC WEB V3.9 (PCB V1.3/V1.8) | {"DEMO" if a.demo else "UART / CAN BENCH DIAGNOSTIC"} | http://{a.listen}:{a.http_port}\nCSV: {path}\nCtrl+C to exit',flush=True);server.serve_forever()
     except KeyboardInterrupt: pass
     finally:
         stop.set(); motor.cancel.set()
