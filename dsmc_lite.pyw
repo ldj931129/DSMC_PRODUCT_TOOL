@@ -2630,7 +2630,7 @@ class App(QMainWindow):
         else:
             title, _detail, level = core.stop_reason(m.get('message', ''))
             self.motor_reason.setText(('마지막 결과: ' if m.get('message') else '') + title)
-            if self.start_err:
+            if self.start_err and level != 'alarm':      # '모터 전원을 직접 끄세요' 경고를 가리지 않는다
                 title, level = 'START를 하지 못했습니다: ' + core.ko_error(self.start_err), 'stop'
                 self.motor_reason.setText(title)
             self._style(self.motor_reason, f'font-size:11pt; font-weight:bold; color:{RED if level == "alarm" else (AMBER if level == "stop" else INK)};')

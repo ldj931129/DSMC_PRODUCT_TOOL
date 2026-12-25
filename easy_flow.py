@@ -263,7 +263,7 @@ class Runner:
     def fasting(self, on):
         """[절식 ON] / [절식 OFF] on the feeder step: goes to the feeders that passed the communication check."""
         L = self.local
-        if self.key() == 'feeder' and L.get('phase') in ('fasting', 'done') and L.get('ok_ids') and self.on('fasting'):
+        if self.key() == 'feeder' and L.get('phase') in ('fasting', 'done') and L.get('ok_ids') and self.on('fasting') and not L.get('fast_lost'):
             L.update(phase='fast_run', fast_req='on' if on else 'off')
             L.pop('fast_t', None)
             self.status['feeder'] = 'running'        # 응답을 받기 전에는 다음 단계로 못 간다
@@ -587,6 +587,8 @@ class Runner:
                 if running and L[f'{d}_seen'] is None:
                     L[f'{d}_seen'] = now
                 if L[f'{d}_seen'] is not None and now - L[f'{d}_seen'] >= RUN:
+                    if not running:                  # 아래 STOP이 Pi의 보호 정지 메시지를 덮어쓰기 전에 읽어 둔다
+                        L[f'{d}_early'] = cut_short(m.get('message'))
                     self.pending_actions.append('motor_stop')
                     L['phase'] = ph = f'stop_{d}'
                     L[f'{d}_tstop'] = now
@@ -707,6 +709,8 @@ class Runner:
                 self.info['feeders'] = '검사 못 함: ' + why
                 if self.on('fasting'):
                     self.items['fasting'] = ('안 보냄 (CAN 검사 못 함)', 'FAIL')
+            else:
+                L['fast_lost'] = True       # 토글이 갔는지 모른다: 상태를 다시 읽기 전에는 더 보내지 않는다
             L.update(phase='done', tool_error=True)
 
         def answered():
@@ -875,7 +879,7 @@ class Runner:
                 L['phase'] = 'done'
         if L['phase'] == 'done':
             view['fail_on'] = False
-            if self.on('fasting') and ok:
+            if self.on('fasting') and ok and not L.get('fast_lost'):
                 view['fasting'] = True       # can still send ON / OFF again (e.g. back to 해제)
             sts = [self.items[k][1] for k in ('feeder', 'fasting') if k in self.items]
             failed = 'FAIL' in sts

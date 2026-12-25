@@ -476,4 +476,15 @@ for _ in range(20): scan_tick(1, bench=False)
 check('LAN lost during the search -> waits', R.items['feeder'][1] == 'WAIT')
 for _ in range(45): scan_tick(1, bench=False)
 check('... and in the end says the test could not run, not a bad feeder: ' + R.items['feeder'][0], '검사 못 함' in R.items['feeder'][0])
+fresh_motor_step(); motor_run_until(lambda: R.local.get('cw_seen') is not None)
+for _ in range(20): tick()
+B.busy = False; B.coils &= ~(1 << 7); B.t = R.local['cw_seen'] + R.cfg['motor_run_s'] - .2     # protection stop in the very last poll
+_real = B.state; B.state = lambda: dict(_real(), motor=dict(busy=False, fault=False, message='F.G 펄스 없음 자동 정지 | STOP logic confirmed'))
+tick(); assert R.local['phase'] == 'stop_cw'
+B.state = lambda: dict(_real(), motor=dict(busy=False, fault=False, message='STOP logic confirmed')); tick(); del B.state
+check('our own STOP erased the protection message -> still FAIL: ' + R.items['cw'][0], R.items['cw'][1] == 'FAIL' and '도중에 멈춤' in R.items['cw'][0])
+R.reset(); R.goto(5); FSTATE.clear()
+for _ in range(10): tick(dt=1.0)
+R.fasting(True); tick(dt=1.0, can_error='CAN busy'); tick(dt=1.0, can_error='CAN busy'); v = tick(dt=1.0, can_error='CAN busy'); n = len(FAST_IDS); R.fasting(False); v = tick(dt=1.0, can_error='CAN busy')
+check('절식 result unknown -> FAIL, no more ON / OFF until read again', R.items['fasting'][1] == 'FAIL' and v['fasting'] is None and len(FAST_IDS) == n and R.local['phase'] == 'done')
 print(f'\nALL {ok} PASS')
