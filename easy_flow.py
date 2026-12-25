@@ -400,7 +400,7 @@ class Runner:
 
     # 2 ---------------------------------------------------------------
     def _tick_enter(self, ctx, now, view, dec, st):
-        if not ctx.get('connected'):
+        if not ctx.get('connected') or (ctx.get('bench_error') and ctx.get('install_needed')):
             self.goto(0)
             return
         if ctx.get('session') and (ctx.get('live') or self.feed_only() or self.clone_only()):
@@ -421,7 +421,7 @@ class Runner:
                 view['say'] = '보드(STM32)가 응답하지 않습니다.\n보드 전원과 UART 케이블을 확인하세요'
                 view['hint'] = '그래도 안 되면 [운영 복구]를 누르고 담당자를 부르세요.\n담당자: 개발자 모드에서 보드 1.3 / 1.8 선택도 확인하세요.'
                 if ctx.get('bench_error'):          # 보드가 아니라 PC와 Pi 사이 문제다
-                    view['say'], view['hint'] = ctx['bench_error'], '[설치 / 업데이트]는 개발자 모드에 있습니다. 담당자를 부르세요.'
+                    view['say'], view['hint'] = ctx['bench_error'], '복구가 끝나면 이 자리에 [설치 / 업데이트] 버튼이 나옵니다.'
                 view.update(action='운영 복구', action_on=not ctx.get('busy'))
 
     # 3 ---------------------------------------------------------------

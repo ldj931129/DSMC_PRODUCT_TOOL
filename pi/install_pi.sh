@@ -37,5 +37,11 @@ for f in "$home/.ssh" "$home/.ssh/authorized_keys"; do [ ! -e "$f" ] || chown -h
 # A failure here is not fatal: the PC tool then keeps using the password connection.
 sudo -u pi sh -c 'umask 077; cd "$2" && mkdir -p .ssh && chmod 700 .ssh && touch .ssh/authorized_keys && chmod 600 .ssh/authorized_keys || exit 1; grep -qxF "$1" .ssh/authorized_keys || { [ -z "$(tail -c1 .ssh/authorized_keys)" ] || echo >> .ssh/authorized_keys; printf "%s\n" "$1" >> .ssh/authorized_keys; }' sh "$line" "$home" || echo "service key not registered in $home/.ssh"
 systemctl daemon-reload
+# Direct PC-Pi cable (no DHCP): NetworkManager gives up after about 3 minutes and removes every address. Keep it waiting instead.
+if [ -d /etc/NetworkManager ]; then
+  mkdir -p /etc/NetworkManager/conf.d
+  printf '[connection-dsmc]\nmatch-device=type:ethernet\nipv4.dhcp-timeout=2147483647\n' > /etc/NetworkManager/conf.d/dsmc-direct-cable.conf
+  nmcli general reload conf >/dev/null 2>&1 || true
+fi
 # Do not enable the bench server on boot or stop existing PM2 processes during installation.
 echo 'Installed. Existing PM2 services unchanged.'

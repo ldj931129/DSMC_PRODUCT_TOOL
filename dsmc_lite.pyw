@@ -1231,7 +1231,7 @@ class App(QMainWindow):
         if err and ('서비스 키' in err or '검사 프로그램이 없거나' in err or self.install_err):
             return True
         s = self.svc or {}
-        return bool(s) and s.get('service_revision') != core.REVISION and not s.get('session')
+        return bool(s) and (s.get('service_revision') != core.REVISION or bool(self.bench_err)) and not s.get('session')
 
     def _easy_do(self, action, ctx):
         if action == 'connect':
@@ -1593,7 +1593,7 @@ class App(QMainWindow):
                                         '1. Pi 전원과 LAN 선을 확인하세요.\n'
                                         '2. 전원을 켠 지 1~2분 지난 뒤 다시 찾으세요.\n'
                                         '3. 계속 안 되면 담당자를 부르세요.\n\n'
-                                        '담당자: PC와 Pi를 직접 연결했으면 PC 랜카드를 "자동으로 IP 받기"로 바꾸세요. Pi의 IP는 Pi에서 hostname -I 로 볼 수 있습니다.')
+                                        '담당자: PC와 Pi를 LAN 선으로 직접 연결했으면 선을 뺐다 꽂고 1분 안에 다시 찾으세요. PC 랜카드는 IPv6를 켜고 "자동으로 IP 받기"로 두세요. Pi의 IP는 Pi에서 hostname -I 로 볼 수 있습니다.')
                 return
             items = [core.describe_candidate(d) for d in res]
             item, ok = QInputDialog.getItem(self, core.APP_NAME, f'장비 {len(res)}대를 찾았습니다. 연결할 장비를 고르세요.', items, 0, False)
@@ -1823,7 +1823,7 @@ class App(QMainWindow):
             return
         self.svc_error = ''
         if action == 'install':
-            self.install_err = ''
+            self.install_err = self.bench_err = ''
         old, self.svc = self.svc, res or {}
         if not self.svc.get('ok') and 'session' not in self.svc:      # 상태를 못 읽었을 뿐 검사가 끝난 것은 아니다: STOP과 [운영 복구]를 남긴다
             self.svc.update({k: old[k] for k in ('session', 'board', 'detected_board') if k in old})
@@ -1855,7 +1855,7 @@ class App(QMainWindow):
             host = self.svc['bench_host']
             if host is None:
                 if not self.bench_err:
-                    self.bench_err = 'PC에서 Pi의 검사 서버에 연결하지 못했습니다.\n[운영 복구] 후 [설치 / 업데이트]를 누르세요'
+                    self.bench_err = 'PC에서 Pi의 검사 서버에 연결하지 못했습니다.\n[운영 복구]를 누른 뒤 [설치 / 업데이트]를 누르세요'
                     self.note(self.bench_err.replace('\n', ' '))
                 return
             self.bench_err = ''

@@ -278,8 +278,13 @@ class Ssh:
         self.client = None
 
     def _alive(self):
+        """쓰던 연결이 정말 살아 있는지 물어본다. 선이 빠졌으면 명령을 보내기 전에 알아야 새로 연결할 수 있다."""
         t = self.client.get_transport() if self.client else None
-        return bool(t and t.is_active())
+        try:
+            t.open_session(timeout=5).close()
+            return True
+        except Exception:
+            return False
 
     # ---- forced-command service actions ----
     def service(self, action, timeout=None):
@@ -734,11 +739,11 @@ def parse_arp(text):
 
 
 def parse_ipv6_interfaces(text):
-    """`netsh interface ipv6 show interfaces` -> connected interface indexes (English / Korean output)."""
+    """`netsh interface ipv6 show interfaces` -> interface indexes to ask. Unknown words (other languages) count as connected: asking a dead one costs nothing."""
     out = []
     for line in text.splitlines():
         m = re.match(r'^\s*(\d+)\s+\d+\s+\d+\s+(\S+)\s+(.+)$', line)
-        if m and m.group(2).lower() in ('connected', '연결됨') and 'loopback' not in m.group(3).lower():
+        if m and m.group(2).lower() != 'disconnected' and 'loopback' not in m.group(3).lower():
             out.append(int(m.group(1)))
     return out
 

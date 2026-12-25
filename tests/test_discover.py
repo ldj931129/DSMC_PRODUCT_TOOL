@@ -50,6 +50,8 @@ Idx     Met         MTU          상태                이름
 """
 check('IPv6 interfaces (EN/KO): connected, no loopback', core.parse_ipv6_interfaces(IF_EN) == [12] and core.parse_ipv6_interfaces(IF_KO) == [12])
 
+check('IPv6 interfaces: unknown state word still asked', core.parse_ipv6_interfaces(IF_KO.replace('연결됨', 'verbunden')) == [12])
+
 NB_KO = """
 인터페이스 12: 이더넷
 

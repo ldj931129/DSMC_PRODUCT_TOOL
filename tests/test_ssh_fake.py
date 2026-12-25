@@ -65,6 +65,9 @@ class Sftp:
 
 
 class Transport:
+    def open_session(self, timeout=None):
+        if SERVER.pop('half_dead', None): raise EOFError()
+        return Chan(b'', 0)
     def set_keepalive(self, s): SERVER['keepalive'] = s
     def getpeername(self): return SERVER.get('peer', ('192.168.0.82', 22))
     def is_active(self): return True
@@ -225,6 +228,8 @@ SERVER['stderr'] = b'sudo: /usr/local/sbin/dsmc-service-control: command not fou
 check('Pi program missing -> install needed', isinstance(status_error(), core.KeyRejected))
 SERVER['stderr'] = b''
 check('idle connection is kept alive (a pulled cable is noticed)', SERVER['keepalive'] > 0)
+s = core.Ssh('192.168.0.82', trust(True)); s.service('status'); SERVER['half_dead'] = True; n0 = SERVER['commands'].count('enter')
+check('dead connection found before sending: enter goes out once on a new one', s.service('enter')['ok'] and SERVER['commands'].count('enter') == n0 + 1)
 SERVER['peer'] = ('fe80::7', 22, 0, 12)
 s = core.Ssh('dsmcMP2.local', trust(True)); s.service('status')
 check('name connected over IPv6 link-local: peer keeps its scope', s.peer == 'fe80::7%12')

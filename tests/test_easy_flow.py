@@ -490,4 +490,6 @@ check('절식 result unknown -> FAIL, no more ON / OFF until read again', R.item
 R.reset(); R.goto(1)
 R.tick(dict(CTX, now=0.0, live=False, state=None, dec=None, session=True, bench_error='X')); v = R.tick(dict(CTX, now=11.0, live=False, state=None, dec=None, session=True, bench_error='X'))
 check('검사 서버에 닿지 못하면 보드 탓으로 안내하지 않음', v['say'] == 'X' and v['action'] == '운영 복구')
+R.tick(dict(CTX, now=12.0, live=False, state=None, dec=None, session=False, bench_error='X', install_needed=True)); v = R.tick(dict(CTX, now=13.0, live=False, state=None, dec=None, session=False, bench_error='X', install_needed=True))
+check('... 복구한 뒤에는 [설치 / 업데이트]가 나옴', v['action'] == '설치 / 업데이트' and v['action_on'])
 print(f'\nALL {ok} PASS')
