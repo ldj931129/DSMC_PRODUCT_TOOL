@@ -170,11 +170,11 @@ def install_error(diag):
         return str(e)
     return ''
 m5 = install_error(b'Authentication refused: bad ownership or modes for directory /home/pi\nsecret pw here')
-check('refused after install: folder permission named', '폴더 권한' in m5 and '/home/pi' in m5 and '아직 설치되지' not in m5)
+check('refused after install: folder permission named', '폴더 권한' in m5 and '/home/pi' in m5 and '아직 없습니다' not in m5)
 check('refused after install: still an install-needed error, password hidden', '서비스 키' in m5 and '비밀번호' not in m5 and 'pw' not in m5)
 check('refused after install: sshd setting named', 'PubkeyAuthentication no' in install_error(b'pubkeyauthentication no\nauthorizedkeysfile .ssh/authorized_keys'))
 check('refused after install: other key file named', '/etc/ssh/keys' in install_error(b'pubkeyauthentication yes\nauthorizedkeysfile /etc/ssh/keys/%u'))
-check('refused after install: unknown reason says so', '찾지 못함' in install_error(b'pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys'))
+check('refused after install: unknown reason says so', '찾지 못했습니다' in install_error(b'pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys'))
 SERVER['key_ok'] = True
 SERVER['drop'] = 1; n0 = SERVER['commands'].count('status')
 r = core.Ssh('192.168.0.82', trust(True)).service('status')

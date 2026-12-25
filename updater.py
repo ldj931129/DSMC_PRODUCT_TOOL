@@ -123,8 +123,8 @@ def urlopen(req, timeout=8):
 def _tls_hint(e):
     t = str(getattr(e, 'reason', e))
     if 'CERTIFICATE_VERIFY_FAILED' in t:
-        return (' — HTTPS 인증서 확인 실패. 이 PC에서 브라우저로 https://github.com 이 열리는지 확인하세요'
-                ' (회사 방화벽이 HTTPS를 검사하면 담당자에게 인증서 등록 문의)')
+        return ('\nHTTPS 인증서를 확인하지 못했습니다. 이 PC의 브라우저로 https://github.com 이 열리는지 확인하세요.'
+                '\n회사 방화벽을 쓰면 담당자에게 인증서 등록을 문의하세요.')
     return ''
 
 
@@ -140,12 +140,12 @@ def _request(url, token, accept='application/vnd.github+json'):
 def _http_error_text(e, cfg):
     code = getattr(e, 'code', None)
     if code == 404:
-        return ('저장소 또는 릴리스를 찾지 못함 (404). 저장소 이름 확인'
-                + ('' if cfg.get('token') else ' — 비공개 저장소면 읽기 토큰이 필요합니다') + f'  [{cfg.get("full")}]')
+        return ('저장소나 릴리스를 찾지 못했습니다 (404). 저장소 이름을 확인하세요.'
+                + ('' if cfg.get('token') else ' 비공개 저장소면 읽기 토큰이 필요합니다.') + f'  [{cfg.get("full")}]')
     if code == 401:
-        return '토큰이 틀렸거나 만료됨 (401) — 새 읽기 토큰을 넣으세요'
+        return '토큰이 틀렸거나 만료됐습니다 (401). 새 읽기 토큰을 넣으세요.'
     if code == 403:
-        return 'GitHub 접근 거부 / 요청 한도 초과 (403) — 토큰 권한(Contents: Read) 확인 또는 잠시 뒤 다시'
+        return 'GitHub가 요청을 거절했습니다 (403). 잠시 뒤 다시 누르세요. 계속되면 토큰 권한(Contents: Read)을 확인하세요.'
     return f'GitHub 오류 {code}'
 
 
@@ -153,7 +153,7 @@ def check_latest(cfg, opener=None, timeout=8):
     """-> dict(version, tag, notes, name, url, size, sha256, html) of the newest release, or raises UpdateError."""
     opener = opener or urlopen
     if not cfg.get('full'):
-        raise UpdateError('업데이트 저장소가 설정되지 않음 (개발자 모드 → [업데이트 설정])')
+        raise UpdateError('업데이트 저장소가 정해지지 않았습니다. 개발자 모드의 [업데이트 설정]에서 넣으세요.')
     url = f'{cfg["api"]}/repos/{cfg["full"]}/releases/latest'
     try:
         with opener(_request(url, cfg.get('token')), timeout=timeout) as f:
@@ -161,14 +161,14 @@ def check_latest(cfg, opener=None, timeout=8):
     except urllib.error.HTTPError as e:
         raise UpdateError(_http_error_text(e, cfg)) from None
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-        raise UpdateError(f'GitHub 연결 실패 (인터넷 / 방화벽 확인): {getattr(e, "reason", e)}' + _tls_hint(e)) from None
+        raise UpdateError(f'GitHub에 연결하지 못했습니다. 인터넷과 방화벽을 확인하세요. ({getattr(e, "reason", e)})' + _tls_hint(e)) from None
     except ValueError:
-        raise UpdateError('GitHub 응답이 이상함 (사내 프록시 / 로그인 페이지?)') from None
+        raise UpdateError('GitHub 응답을 읽지 못했습니다. 회사 프록시나 로그인 페이지가 막고 있을 수 있습니다.') from None
     assets = d.get('assets') or []
     exes = [a for a in assets if str(a.get('name', '')).lower().endswith('.exe')]
     exes.sort(key=lambda a: not str(a.get('name', '')).startswith(ASSET_PREFIX))
     if not exes:
-        raise UpdateError(f'릴리스 {d.get("tag_name")}에 .exe 파일이 없음')
+        raise UpdateError(f'릴리스 {d.get("tag_name")}에 .exe 파일이 없습니다.')
     a = exes[0]
     sha = ''
     dg = str(a.get('digest') or '')
@@ -196,7 +196,7 @@ def download(info, cfg, dest, progress=lambda pct: None, opener=None, timeout=30
     """Download the release exe to dest, checking size, SHA256 and the 'MZ' exe header. -> dest path."""
     opener = opener or urlopen
     if not info.get('sha256'):
-        raise UpdateError('릴리스에 SHA256이 없어 받지 않음 (RELEASE.ps1로 올리면 자동으로 들어갑니다)')
+        raise UpdateError('릴리스에 SHA256이 없어 받지 않았습니다. (RELEASE.ps1로 올리면 자동으로 들어갑니다)')
     dest = pathlib.Path(dest)
     part = dest.with_name(dest.name + '.part')
     try:
@@ -222,28 +222,28 @@ def download(info, cfg, dest, progress=lambda pct: None, opener=None, timeout=30
     except urllib.error.HTTPError as e:
         raise UpdateError(_http_error_text(e, cfg)) from None
     except PermissionError:
-        raise UpdateError(f'이 폴더에 쓸 수 없음 — 프로그램을 바탕화면 / 문서 같은 쓰기 가능한 폴더로 옮기세요: {dest.parent}') from None
+        raise UpdateError(f'이 폴더에는 저장할 수 없습니다. 프로그램을 바탕화면이나 문서 폴더로 옮기세요: {dest.parent}') from None
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
         try:
             part.unlink()
         except OSError:
             pass
-        raise UpdateError(f'받기 실패: {getattr(e, "reason", e)}' + _tls_hint(e)) from None
+        raise UpdateError(f'새 버전을 받지 못했습니다. ({getattr(e, "reason", e)})' + _tls_hint(e)) from None
     problem = ''
     if info.get('size') and n != info['size']:
-        problem = f'크기 불일치 ({n} / {info["size"]} bytes)'
+        problem = f'파일 크기가 다릅니다 ({n} / {info["size"]} bytes)'
     elif h.hexdigest() != info['sha256'].lower():
-        problem = 'SHA256 불일치 (파일 손상 또는 변조)'
+        problem = 'SHA256이 다릅니다 (파일 손상 또는 변조)'
     else:
         with open(part, 'rb') as f:
             if f.read(2) != b'MZ':
-                problem = 'Windows 실행 파일이 아님'
+                problem = 'Windows 실행 파일이 아닙니다'
     if problem:
         try:
             part.unlink()
         except OSError:
             pass
-        raise UpdateError('받은 파일 검증 실패: ' + problem)
+        raise UpdateError('받은 파일을 쓸 수 없습니다: ' + problem)
     os.replace(part, dest)
     return dest
 
@@ -322,7 +322,7 @@ def finish_update(argv, me=None, alive=_pid_alive, popen=subprocess.Popen, sleep
                 pass
             sleep(.5)
     if err is not None:
-        msg = f'업데이트 파일 교체 실패: {err}\n새 버전을 그대로 실행합니다: {me}'
+        msg = f'기존 파일을 새 버전으로 바꾸지 못했습니다: {err}\n새 버전을 이 위치에서 실행합니다: {me}'
         if log:
             log(msg)
         popen([str(me)], close_fds=True, cwd=str(me.parent), env=clean_env())
@@ -330,7 +330,7 @@ def finish_update(argv, me=None, alive=_pid_alive, popen=subprocess.Popen, sleep
     try:
         popen([str(cur)], close_fds=True, cwd=str(cur.parent), env=clean_env())
     except OSError as e:
-        return False, f'업데이트는 끝났지만 실행 실패 (백신 차단?): {e}\n직접 실행하세요: {cur}'
+        return False, f'업데이트는 끝났지만 다시 켜지 못했습니다. 백신이 막았을 수 있습니다: {e}\n이 파일을 직접 실행하세요: {cur}'
     return True, f'{cur.name} 업데이트 완료'
 
 

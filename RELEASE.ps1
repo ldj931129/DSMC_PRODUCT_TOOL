@@ -35,6 +35,6 @@ $notes = if ($m.Success) { $m.Value.Trim() } else { "DSMC PRODUCT TOOL $ver" }
 $notesFile = Join-Path $PSScriptRoot "dist\notes_$ver.md"
 [IO.File]::WriteAllText($notesFile, $notes + "`n`nsha256: $hash`n", (New-Object Text.UTF8Encoding $false))
 
-gh release create "v$ver" $exe $shaFile --repo $Repo --title "DSMC PRODUCT TOOL $ver" --notes-file $notesFile
-if ($LASTEXITCODE -ne 0) { throw "릴리스 실패 -> gh auth login 했는지, v$ver 태그가 이미 있는지 확인" }
+gh release create "V$ver" $exe $shaFile --repo $Repo --title "DSMC PRODUCT TOOL $ver" --notes-file $notesFile
+if ($LASTEXITCODE -ne 0) { throw "릴리스 실패 -> gh auth login 했는지, V$ver 태그가 이미 있는지 확인" }
 Write-Host "완료: 라인 PC들은 다음 실행 때 [⬆ 새 버전 $ver] 을 보게 됩니다." -ForegroundColor Green

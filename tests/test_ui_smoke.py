@@ -195,14 +195,14 @@ try:
     pump(.8)
     c = app.svc_cards
     check('banner: connected and ready: ' + app.banner.text()[:40], '연결됨' in app.banner.text() and '[검사 시작]' in app.banner.toolTip())
-    check('status shown: DSMC ONLINE, DSMCFeed skipped', c['DSMC'].text() == 'ONLINE' and '없음' in c['DSMCFeed'].text())
+    check('status shown: DSMC ONLINE, DSMCFeed skipped', c['DSMC'].text() == '실행 중' and '없음' in c['DSMCFeed'].text())
     check('검사 시작 enabled, 운영 복구 disabled', app.b_enter.isEnabled() and not app.b_restore.isEnabled())
     check('motor disabled before session', not app.b_start.isEnabled())
 
     app.enter(); pump(1.5)
-    check('safety confirmation asked once', any('검사 상태로 전환' in a for a in asked))
-    check('session live: STM32 OK card', c['stm'].text().startswith('OK'))
-    check('banner: 검사 중 + STM32 OK: ' + app.banner.text()[:30], '검사 중' in app.banner.text() and 'STM32 OK' in app.banner.text())
+    check('safety confirmation asked once', any('검사를 시작합니다' in a for a in asked))
+    check('session live: STM32 OK card', c['stm'].text().startswith('정상'))
+    check('banner: 검사 중 + STM32 OK: ' + app.banner.text()[:30], '검사 중' in app.banner.text() and 'STM32 정상' in app.banner.text())
     check('auto enter sends plain enter', FakeSsh.actions[-1] == 'enter')
     check('FW value shown', app.val_rows[0][1].text().startswith('4.0.0.0'))
     check('1.8 LED labels incl. OCD', any(t.text() == 'OCD' for _, _, t in app.led_cells))
@@ -506,7 +506,7 @@ try:
              ['127 (0x07F)', '수동 급이량 (설정값)', '0x07F', '', 0, '요청', '500'],
              ['127 (0x07F)', 'CMD ACK', '0x07F', '', 0, 'TX', '수동 급이 설정값 500 응답 OK']]
     _sm = core.summarize_can_rows(_rows)
-    check('feeder with manual amount 0 -> right table, says why: ' + _sm['1']['result'], not core.responded(_sm['1']) and '설정량 0' in _sm['1']['result'])
+    check('feeder with manual amount 0 -> right table, says why: ' + _sm['1']['result'], not core.responded(_sm['1']) and '설정량이 0' in _sm['1']['result'])
     check('sent amount shown: ' + _sm['127']['result'], core.responded(_sm['127']) and '양 500' in _sm['127']['result'])
     app.id_end.setText('30'); app.can_start('active'); pump(2.5)
     check(f'CAN search: one row per ID: {app.table.rowCount()}', app.table.rowCount() == 30 and app.table.rows[0][4].text() == 'FW 응답' and app.table.rows[0][3].text() == '2.1.0.2')
@@ -548,12 +548,12 @@ try:
     app.search_pi(); pump(.6)
     check('IP search lists candidate and fills IP: ' + (picked[0][0] if picked else ''), picked and 'Raspberry Pi' in picked[0][0] and app.ip.text() == '169.254.33.7')
     app.ip.setText('127.0.0.1'); app.ssh = FakeSsh(); app.svc_q.put('status'); pump(.8)
-    check('restored: bench closed, DSMC ONLINE again', app.bench is None and c['DSMC'].text() == 'ONLINE')
+    check('restored: bench closed, DSMC ONLINE again', app.bench is None and c['DSMC'].text() == '실행 중')
     check('motor disabled after restore', not app.b_start.isEnabled())
     app.board.setCurrentText('1.3'); pump(.3)
     n = len(asked)
     app.enter(); pump(.5)
-    check('manual 1.3 vs detected 1.8 -> confirmation asked', any('Pi 설정(1.8)' in a for a in asked[n:]))
+    check('manual 1.3 vs detected 1.8 -> confirmation asked', any('Pi 설정은 1.8' in a for a in asked[n:]))
     check('manual board sends enter-1.3', FakeSsh.actions[-1] == 'enter-1.3')
     app.svc_q.put('restore'); pump(1.0)
     app.board.setCurrentText('자동 감지')
@@ -579,6 +579,105 @@ try:
     check('log opens in its own window from [로그]', 'b_log' not in vars(app) and app.b_logwin.text() == '로그' and app.log.lines)
     internal = [ln for ln in app.log.lines if '오류' in ln]
     check('no internal UI errors in log: ' + str(internal[:2]), not internal)
+    # ---- 1.9.15 점검에서 찾은 오류 (가짜 검사 서버로 화면 쪽만 확인)
+    pump(.5)
+    class FakeBench:
+        token = 't'; host = '127.0.0.1'; sent = []; fail = False; can_fail = None
+        def __init__(self): self.busy = False; self.age = 0.1
+        def state(self): return dict(app_state, age=self.age, motor=dict(busy=self.busy, fault=False, message=''))
+        def can_state(self): return dict(running=False, rows=[], status='Ready')
+        def motor(self, action, rid=None):
+            if self.fail: raise core.BenchError('timed out')
+            FakeBench.sent.append(action)
+            if action.startswith('start'): self.busy = True
+            if action == 'stop': self.busy = False
+        def can_start(self, params):
+            FakeBench.sent.append(params)
+            if self.can_fail: raise core.BenchError(self.can_fail)
+        def can_stop(self): FakeBench.sent.append('can_stop')
+    app_state = dict(ok=True, board='1.8', coils=1 | 0b1110 | 1 << 12, regs=[0x4C52, 0x4001] + [0] * 30, seq=1)
+    def link(**svc):
+        """연결된 상태를 직접 만든다. 상태 확인(SSH)은 끊어 둔다."""
+        app.ssh = types.SimpleNamespace(host='127.0.0.1', close=lambda: None, service=lambda a: (_ for _ in ()).throw(RuntimeError('x')))
+        app.svc = dict(ok=True, service_revision=core.REVISION, session=True, board='1.8', detected_board='1.8', **svc)
+        app.svc_error = '!'; app.busy_svc = None; app.next_flow = None; app.connecting = False; app.clone = {}; app.clone_checked = app.ssh
+        app.bench = FakeBench(); app.can = {}; app.can_err = ''; app.can_starting = False; FakeBench.sent.clear(); pump(.5)
+        return app.bench
+    fb = link()
+    check('live with a fresh STM32 value', app.live())
+    fb.age = 9.0; pump(.5)
+    check('STM32 value older than 3 s is not live (Pi worker stuck)', not app.live() and app.live(need_stm=False))
+    fb.age = 0.1; pump(.5)
+
+    # 같은 버튼을 두 번 눌러도 한 번만
+    _q = app.svc_q; app.svc_q = queue_stub = types.SimpleNamespace(items=[], put=lambda x: queue_stub.items.append(x), get=lambda timeout=0: _q.get(timeout=timeout))
+    app.svc['session'] = False; app.safety_ok = True; app.board.setCurrentText('자동 감지'); app.enter(); app.enter(); app.restore()
+    check('[검사 시작] twice + [운영 복구] while it runs -> one request', queue_stub.items == ['enter'] and app.busy_svc == 'enter')
+    app.busy_svc = None; app.svc['session'] = True
+
+    # 다음 장비: 모터가 도는 동안은 복구를 보내지 않는다
+    if app.stack.currentIndex() != 0: app.toggle_mode()
+    app.easy.reset(); queue_stub.items.clear(); fb.busy = True; pump(.5); fb.motor = lambda a, r=None: FakeBench.sent.append(a)
+    app._easy_new_pi(); pump(.4)
+    check('next unit while the motor still turns -> restore waits', app.next_flow == 'wait' and not queue_stub.items)
+    fb.busy = False; pump(.6)
+    check('motor stopped -> restore sent once', queue_stub.items == ['restore'] and app.next_flow == 'restore')
+    n = len(asked); app._on_svc(app.ssh, 'restore', None, RuntimeError('State verification timeout: DSMC; check status before retry')); app.busy_svc = None; pump(.4)
+    check('restore failed -> one Korean dialog, buttons back', app.next_flow is None and len(asked) == n + 1 and '확인 시간이 초과' in asked[-1] and '담당자용 원문' in asked[-1])
+
+    # 모드 전환 / 방향 / CAN 값
+    fb = link(); app.toggle_mode(); app.pick('cw'); app.motor_start(); pump(.6)
+    check('developer mode: motor turning', fb.busy)
+    app.toggle_mode(); pump(.4)
+    check('to 검사 모드 while the motor turns -> STOP', 'stop' in FakeBench.sent and not fb.busy)
+    fb.busy = True; pump(.4); app.direction = 'cw'; FakeBench.sent.clear(); app._easy_do('motor_ccw', app._easy_ctx()); pump(.3)
+    check('검사 모드 CCW starts CCW even if the last state still said busy', 'start_ccw' in FakeBench.sent)
+    app.motor_stop(); pump(.3); fb.busy = False; pump(.4)
+    app.timeout.setText('9999'); app.repeat.setText('20'); FakeBench.sent.clear(); app._easy_do('feeder_scan', app._easy_ctx()); pump(.3)
+    sent = [x for x in FakeBench.sent if isinstance(x, dict)][-1]
+    check('검사 모드 CAN search ignores the developer fields', sent['timeout'] == '100' and sent['repeat'] == '1')
+    app.timeout.setText('100'); app.repeat.setText('1')
+    fb.can_fail = 'CAN job already running'; app.toggle_mode(); app.can_start('active'); pump(.5)
+    check('CAN start refused -> reason on the screen, in Korean: ' + app.can_status.text(), '시작하지 못했습니다' in app.can_status.text() and '이미' not in app.can_status.text() and 'already' not in app.can_status.text())
+    fb.can_fail = None; app.can_start('active')
+    check('new CAN job clears the old error', app.can_err == '')
+
+    # 정지 명령을 못 보냄 -> 바로 알림
+    fb = link(); fb.busy = True; pump(.4); fb.fail = True; n = len(asked); app.motor_stop(); pump(1.2)
+    check('STOP could not be sent while turning -> told to cut the motor power', len(asked) == n + 1 and '모터 전원을 직접 끄세요' in asked[-1])
+    fb.fail = False; fb.busy = False
+
+    # 끊긴 뒤 남은 옛 상태
+    fb = link(); fb.busy = True; pump(.4); app.can = dict(running=True); app.bench = None; app.state_t -= 10; queue_stub.items.clear(); app.restore()
+    check('bench lost: old "busy" does not block [운영 복구]', queue_stub.items == ['restore'])
+    app.busy_svc = None
+
+    # Pi 오류 답 = 새 Pi가 아니다
+    fb = link(); app.svc = dict(ok=False, error='boom'); app.svc_error = ''; app._update_banner()
+    check('Pi answered with an error -> not called an old version: ' + app.banner.text(), '확인하지 못했습니다' in app.banner.text() and app._pi_error() == 'boom')
+
+    # 다른 장비로 연결 / 종료
+    fb = link(); app.ip.setText('10.0.0.9'); _ask = app.ask; app.ask = lambda text, warn=False: (asked.append(text), False)[1]
+    old = app.ssh; app.connect_pi()
+    check('connecting to another Pi in 검사 상태 asks first; [아니요] keeps this one', app.ssh is old and '운영 프로그램이 멈춘 채로' in asked[-1])
+    app.busy_svc = 'install'; ev = types.SimpleNamespace(accept=lambda: None, ignore=lambda: asked.append('IGNORED')); app.closeEvent(ev)
+    check('closing while installing asks first', asked[-1] == 'IGNORED' and '설치하는 중' in asked[-2])
+    app.busy_svc = None; app.clone = dict(running=True); app.closeEvent(ev)
+    check('closing while cloning asks first', asked[-1] == 'IGNORED' and 'SD 복제 중' in asked[-2])
+    app.ask = _ask; del app.ask; app.clone = {}
+
+    # 복제 남은 시간은 Pi 시계와 무관
+    app.busy_svc = None; app.clone = dict(running=True, pct=20, started=0, phase='복사'); app._update_banner()
+    app.clone_t0 = (app.clone_t0[0] - 60, 20); app.clone['pct'] = 50; app._update_banner()
+    check('clone time left from this PC clock: ' + app.clone_bar.format(), '약 1분 4' in app.clone_bar.format() or '약 1분 5' in app.clone_bar.format() or '약 1분 3' in app.clone_bar.format() or '약 1분 40초' in app.clone_bar.format())
+    app.clone = {}
+
+    # 엑셀이 결과 파일을 잡고 있음
+    _save = ui.easy_flow.save_csv; ui.easy_flow.save_csv = lambda *a, **k: (_ for _ in ()).throw(PermissionError('denied'))
+    app._easy_do('save_csv', app._easy_ctx()); ui.easy_flow.save_csv = _save
+    check('result file open in Excel -> says to close it', '엑셀' in asked[-1])
+    check('SD 복제 tab: green band says ready, not 검사 중', (lambda: (link(), setattr(app, 'svc_error', ''), app.stack.setCurrentIndex(0), app.easy.set_product('clone'), app._update_banner(), 'SD 복제 준비됨' in app.banner.text())[-1])())
+    app.svc_q = _q; app.svc = {}; app.ssh = None; app.bench = None; app.run_id = None
     ev = types.SimpleNamespace(accepted=None, accept=lambda: setattr(ev, 'accepted', True), ignore=lambda: setattr(ev, 'accepted', False))
     app.closeEvent(ev)
     check('closed cleanly', ev.accepted is True and app.alive is False)
